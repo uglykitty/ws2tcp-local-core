@@ -18,7 +18,11 @@ use wintun::{Adapter, Session};
 pub(super) struct Device {
     pub(super) outbound: outbound::Outbound,
     // Drop routes before closing the adapter, including on partial setup.
-    routes: routes::Routes,
+    full: std::sync::Mutex<Option<routes::Routes>>,
+    _pools: routes::Routes,
+    bypasses: Vec<std::net::IpAddr>,
+    index: u32,
+    fake_ip: bool,
     session: Arc<Session>,
     input: Mutex<mpsc::Receiver<io::Result<Vec<u8>>>>,
     reader: Option<thread::JoinHandle<()>>,
@@ -28,6 +32,7 @@ pub(super) fn open(
     v4: Ipv4Addr,
     v6: Ipv6Addr,
     fake_ip: bool,
+    global: bool,
     hops: &[SocketAddr],
     dns: Option<SocketAddr>,
     via_proxy: bool,
@@ -49,14 +54,30 @@ pub(super) fn open(
     );
     let outbound = outbound::Outbound::detect(via_proxy);
     let mut routes = routes::Routes::new(fake_ip)?;
-    for addr in hops.iter().chain(dns.iter()) {
-        routes.bypass(addr.ip().to_canonical())?;
-    }
+    let bypasses = hops
+        .iter()
+        .chain(dns.iter())
+        .map(|a| a.ip().to_canonical())
+        .collect();
     let adapter = Adapter::create(&lib, name, name, None)
         .context("create Wintun adapter (run as Administrator)")?;
     let session = Arc::new(adapter.start_session(4 * 1024 * 1024)?);
     let index = adapter.get_adapter_index()?;
-    routes.configure(index, v4, v6)?;
+    routes.configure(index, v4, v6, dns.is_some())?;
+    if fake_ip {
+        routes.fake_ranges(index)?;
+    }
+    if dns.is_some() {
+        let peer = super::fake::DNS_PEER;
+        ensure!(
+            peer != v4 && routes::best(peer.into())?.InterfaceIndex == index,
+            "Wintun DNS address {peer} conflicts with an existing address or route"
+        );
+        adapter
+            .set_dns_servers(&[peer.into()])
+            .context("set Wintun DNS server")?;
+        tracing::info!(%peer, "Wintun DNS interception enabled");
+    }
     let (tx, rx) = mpsc::channel(256);
     // A blocking Wintun wait must not stall the single-thread Tokio runtime.
     let read = session.clone();
@@ -75,23 +96,70 @@ pub(super) fn open(
             }
         })?;
     tracing::info!(index, "Wintun routes installed");
-    Ok(Device {
+    let device = Device {
         outbound,
-        routes,
+        _pools: routes,
+        full: std::sync::Mutex::new(None),
+        bypasses,
+        index,
+        fake_ip,
         session,
         input: Mutex::new(rx),
         reader: Some(reader),
-    })
+    };
+    device.set_global(global)?;
+    Ok(device)
 }
 
 impl Device {
-    pub(super) async fn maintain(&self, gateway: &crate::service::GatewayForwarder) -> Result<()> {
-        let index = self.session.get_adapter().get_adapter_index()?;
-        loop {
-            self.routes.renew_bypasses()?;
-            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
-            check_gateway(index, gateway).await?;
+    // The pool routes stay live during transitions. Dropping only the full
+    // guard removes split defaults first, then the uplink exceptions.
+    fn set_global(&self, global: bool) -> Result<()> {
+        let mut full = self.full.lock().unwrap();
+        if !self.fake_ip || global {
+            if full.is_none() {
+                let mut routes = routes::Routes::new(false)?;
+                for &ip in &self.bypasses {
+                    routes.bypass(ip)?;
+                }
+                routes.split_defaults(self.index)?;
+                *full = Some(routes);
+            }
+        } else {
+            *full = None;
         }
+        tracing::info!(
+            index = self.index,
+            full_capture = full.is_some(),
+            "Wintun routing updated"
+        );
+        Ok(())
+    }
+
+    fn renew(&self) -> Result<()> {
+        if let Some(routes) = self.full.lock().unwrap().as_ref() {
+            routes.renew_bypasses()?;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn maintain(&self, gateway: &crate::service::GatewayForwarder) -> Result<()> {
+        let rules = &gateway.0.routing_rules;
+        let mut changes = rules.mode_changes.subscribe();
+        let update = async {
+            loop {
+                self.set_global(rules.is_global())?;
+                changes.changed().await?;
+            }
+        };
+        let renew = async {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                self.renew()?;
+                check_gateway(self.index, gateway).await?;
+            }
+        };
+        tokio::select! { r=update => r, r=renew => r }
     }
 }
 

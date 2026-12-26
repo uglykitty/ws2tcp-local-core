@@ -43,6 +43,8 @@ fn build_http_client(upstream_proxy: Option<&UpstreamProxy>) -> Result<Client> {
 
 #[derive(Debug, Clone)]
 pub(crate) struct RoutingRules {
+    #[cfg(all(windows, feature = "tun"))]
+    pub(crate) mode_changes: tokio::sync::watch::Sender<()>,
     state: Arc<RwLock<RoutingRulesState>>,
     generation: Arc<AtomicU64>,
     custom_domain_rules: Option<PathBuf>,
@@ -129,6 +131,8 @@ impl RoutingRules {
         client: Client,
     ) -> Self {
         Self {
+            #[cfg(all(windows, feature = "tun"))]
+            mode_changes: tokio::sync::watch::channel(()).0,
             state: Arc::new(RwLock::new(state)),
             generation: Arc::new(AtomicU64::new(0)),
             custom_domain_rules,
@@ -182,6 +186,8 @@ impl RoutingRules {
             ProxyMode::Global => {
                 *self.state.write().expect("routing rules lock poisoned") =
                     RoutingRulesState::GlobalProxy;
+                #[cfg(all(windows, feature = "tun"))]
+                self.mode_changes.send_replace(());
                 info!("proxy mode dynamically changed to global");
             }
             ProxyMode::Auto => {
@@ -198,6 +204,8 @@ impl RoutingRules {
                                 return;
                             }
                             *rules.state.write().expect("routing rules lock poisoned") = next_state;
+                            #[cfg(all(windows, feature = "tun"))]
+                            rules.mode_changes.send_replace(());
                             info!("proxy mode dynamically changed to auto");
                             rules.spawn_auto_refresh(loader, rules.refresh_interval, generation);
                         }
@@ -207,12 +215,22 @@ impl RoutingRules {
                             }
                             *rules.state.write().expect("routing rules lock poisoned") =
                                 RoutingRulesState::DirectFallback;
+                            #[cfg(all(windows, feature = "tun"))]
+                            rules.mode_changes.send_replace(());
                             warn!(error = %format_args!("{err:#}"), "failed to switch proxy mode to auto; using direct routing")
                         }
                     }
                 });
             }
         }
+    }
+
+    #[cfg(feature = "tun")]
+    pub(crate) fn is_global(&self) -> bool {
+        matches!(
+            *self.state.read().expect("routing rules lock poisoned"),
+            RoutingRulesState::GlobalProxy
+        )
     }
 
     pub(crate) fn should_proxy_host(&self, host: &str) -> bool {

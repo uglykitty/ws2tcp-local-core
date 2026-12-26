@@ -23,15 +23,27 @@ pub(in crate::tun) struct Outbound {
 
 impl Outbound {
     pub(super) fn detect(via_proxy: bool) -> Self {
-        Self {
-            via_proxy,
-            v4: best(Ipv4Addr::new(192, 0, 2, 1).into())
-                .ok()
-                .map(|r| r.InterfaceIndex),
-            v6: best(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1).into())
-                .ok()
-                .map(|r| r.InterfaceIndex),
-        }
+        let v4 = best(Ipv4Addr::new(192, 0, 2, 1).into())
+            .ok()
+            .map(|r| r.InterfaceIndex);
+        let probe = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1);
+        let v6 = best(probe.into()).ok().map(|r| r.InterfaceIndex);
+        // UDP connect selects a source on the original network without sending
+        // a packet. A private source may still work via NAT, so keep both paths.
+        let source = v6.and_then(|_| {
+            let socket = std::net::UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0)).ok()?;
+            socket.connect((probe, 443)).ok()?;
+            Some(socket.local_addr().ok()?.ip())
+        });
+        let global_v6_source =
+            matches!(source, Some(std::net::IpAddr::V6(ip)) if ip.segments()[0] & 0xe000 == 0x2000);
+        tracing::info!(
+            ?v4,
+            ?v6,
+            global_v6_source,
+            "checked original uplinks before Wintun"
+        );
+        Self { via_proxy, v4, v6 }
     }
 
     fn bind(&self, socket: &impl AsRawSocket, addr: SocketAddr) -> io::Result<()> {

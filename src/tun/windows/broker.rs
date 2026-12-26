@@ -1,4 +1,4 @@
-//! One local pipe per TUN session. Only route exceptions and IP frames cross it.
+//! One local pipe per TUN session. Only routing settings and IP frames cross it.
 //! Authentication, rule files, DNS resolution and outbound sockets stay in the GUI.
 use super::{check_gateway, outbound::Outbound};
 use crate::{
@@ -32,6 +32,7 @@ struct Request {
     hops: Vec<SocketAddr>,
     dns_hijack: bool,
     fake_ip: bool,
+    global: bool,
 }
 
 // Length-delimited frames cap allocations even for a malformed client.
@@ -82,6 +83,7 @@ pub async fn serve_client(mut pipe: NamedPipeServer) -> Result<()> {
         config.address,
         config.address6,
         config.fake_ip,
+        request.global,
         &request.hops,
         resolver.as_ref().map(|r| r.upstream),
         false,
@@ -106,6 +108,11 @@ pub async fn serve_client(mut pipe: NamedPipeServer) -> Result<()> {
         let mut buf = vec![0; 65535];
         loop {
             let n = read_frame(&mut reader, &mut buf).await?;
+            // One-byte mode updates cannot be confused with valid IP packets.
+            if n == 1 && config.fake_ip && buf[0] <= 1 {
+                dev.set_global(buf[0] == 1)?;
+                continue;
+            }
             // Only return TCP/UDP replies addressed to our two interface IPs.
             let valid = match buf[0] >> 4 {
                 4 => n >= 20 && buf[16..20] == config.address.octets() && matches!(buf[9], 6 | 17),
@@ -118,7 +125,7 @@ pub async fn serve_client(mut pipe: NamedPipeServer) -> Result<()> {
     };
     let renew = async {
         loop {
-            dev.routes.renew_bypasses()?;
+            dev.renew()?;
             sleep(Duration::from_secs(30)).await;
         }
     };
@@ -207,10 +214,13 @@ pub(in crate::tun) async fn run(
     let mut pipe = timeout(Duration::from_secs(15), connect())
         .await
         .context("TUN service busy or unavailable")??;
+    let rules = &gateway.0.routing_rules;
+    let mut changes = rules.mode_changes.subscribe();
     let request = serde_json::to_vec(&Request {
         hops,
         dns_hijack: config.dns_hijack,
         fake_ip: config.fake_ip,
+        global: rules.is_global(),
     })?;
     write_frame(&mut pipe, &request).await?;
     let mut reply = [0; 4096];
@@ -227,6 +237,14 @@ pub(in crate::tun) async fn run(
         writer: Mutex::new(writer),
     };
     tracing::info!(index, "dual-stack TUN ready");
+    let update = async {
+        loop {
+            changes.changed().await?;
+            if config.fake_ip {
+                dev.send(&[u8::from(rules.is_global())]).await?;
+            }
+        }
+    };
     let monitor = async {
         loop {
             sleep(Duration::from_secs(30)).await;
@@ -234,6 +252,7 @@ pub(in crate::tun) async fn run(
         }
     };
     tokio::select! {
+        result=update=>result,
         result=monitor=>result,
         result=serve(&dev,gateway.clone(),resolver,outbound)=>result,
     }

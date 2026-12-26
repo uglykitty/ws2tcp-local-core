@@ -1,14 +1,12 @@
 use super::fake::{self, Pool};
 use crate::dns::{self, WAIT};
-use anyhow::{Context, Result, bail, ensure};
-use hickory_proto::{
-    op::{Message, MessageType, Query, ResponseCode},
-    rr::{Name, RData, RecordType},
-};
+use crate::routing_rules::RoutingRules;
+use anyhow::{Context, Result, ensure};
+use hickory_proto::{op::Message, rr::RData};
 use std::{
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite},
@@ -18,7 +16,7 @@ use tokio::{
 #[derive(Clone)]
 pub(super) struct Resolver {
     pub(super) upstream: SocketAddr,
-    pool: Option<Arc<Mutex<Pool>>>,
+    pub(super) pool: Option<Arc<Mutex<Pool>>>,
 }
 
 impl Resolver {
@@ -58,81 +56,127 @@ impl Resolver {
         Ok(None)
     }
 
-    pub async fn answer(&self, request: &[u8], tcp: bool) -> Result<Vec<u8>> {
-        ensure!(dns::query(request), "invalid DNS query");
-        if let Some(pool) = &self.pool
-            && let Some(reply) = pool.lock().unwrap().answer(request)?
-        {
-            return Ok(reply);
-        }
-        timeout(WAIT, async {
-            if tcp {
-                dns::exchange_tcp(self.upstream, request).await
-            } else {
-                dns::exchange_udp(self.upstream, request).await
+    pub async fn answer(&self, request: &[u8], tcp: bool, rules: &RoutingRules) -> Result<Vec<u8>> {
+        let start = Instant::now();
+        let mut source = "upstream";
+        let result = async {
+            ensure!(dns::query(request), "invalid DNS query");
+            if let Some(pool) = &self.pool
+                && let Some(reply) = pool
+                    .lock()
+                    .unwrap()
+                    .answer(request, |host| rules.should_proxy_host(host))?
+            {
+                source = "fake-ip";
+                return Ok(reply);
             }
-        })
-        .await?
+            timeout(WAIT, async {
+                if tcp {
+                    dns::exchange_tcp(self.upstream, request).await
+                } else {
+                    dns::exchange_udp(self.upstream, request).await
+                }
+            })
+            .await
+            .context("DNS upstream timeout")?
+        }
+        .await;
+        let transport = if tcp { "TCP" } else { "UDP" };
+        let elapsed_ms = start.elapsed().as_millis() as u64;
+        match &result {
+            Ok(reply) => tracing::info!(
+                transport,
+                source,
+                elapsed_ms,
+                "DNS {}",
+                response_summary(reply)
+            ),
+            Err(err) => {
+                let query = Message::from_vec(request).ok();
+                let question = query.as_ref().and_then(|q| q.queries().first());
+                tracing::warn!(transport, elapsed_ms, error = %err, "DNS {} {}",
+                    question.map(|q| q.name().to_ascii()).unwrap_or_default(),
+                    question.map(|q| q.query_type().to_string()).unwrap_or_default());
+            }
+        }
+        result
     }
 
-    pub async fn tcp(&self, mut stream: impl AsyncRead + AsyncWrite + Unpin) -> Result<()> {
+    pub async fn tcp(
+        &self,
+        mut stream: impl AsyncRead + AsyncWrite + Unpin,
+        rules: &RoutingRules,
+    ) -> Result<()> {
         loop {
             let request = timeout(Duration::from_secs(30), dns::read_frame(&mut stream)).await??;
-            let reply = self.answer(&request, true).await?;
+            let reply = self.answer(&request, true, rules).await?;
             timeout(WAIT, dns::write_frame(&mut stream, &reply)).await??;
         }
     }
+}
 
-    // Direct connections must never ask the intercepted resolver for a synthesized address.
-    pub async fn real_ip(&self, host: &str, ipv6: bool) -> Result<IpAddr> {
-        let kind = if ipv6 {
-            RecordType::AAAA
-        } else {
-            RecordType::A
-        };
-        timeout(WAIT, async {
-            let mut name = Name::from_ascii(format!("{host}."))?;
-            for _ in 0..8 {
-                let mut request = Message::new();
-                request
-                    .set_id(rand::random())
-                    .set_recursion_desired(true)
-                    .add_query(Query::query(name.clone(), kind));
-                let wire = request.to_vec()?;
-                let mut reply = Message::from_vec(&dns::exchange_udp(self.upstream, &wire).await?)?;
-                if reply.truncated() {
-                    reply = Message::from_vec(&dns::exchange_tcp(self.upstream, &wire).await?)?;
-                }
-                ensure!(
-                    reply.message_type() == MessageType::Response
-                        && reply.queries() == request.queries()
-                        && reply.response_code() == ResponseCode::NoError,
-                    "invalid upstream DNS answer"
-                );
-                let original = name.clone();
-                for rr in reply.answers() {
-                    if rr.name() != &name {
-                        continue;
-                    }
-                    match rr.data() {
-                        Some(RData::A(ip)) if !ipv6 && !fake::contains(ip.0.into()) => {
-                            return Ok(ip.0.into());
-                        }
-                        Some(RData::AAAA(ip))
-                            if ipv6
-                                && !fake::contains(ip.0.into())
-                                && ip.0.to_ipv4_mapped().is_none() =>
-                        {
-                            return Ok(ip.0.into());
-                        }
-                        Some(RData::CNAME(alias)) => name = alias.0.clone(),
-                        _ => {}
-                    }
-                }
-                ensure!(name != original, "no real {kind} answer for {host}");
-            }
-            bail!("too many DNS aliases")
-        })
-        .await?
+// Keep arbitrary TXT data and raw packets out of the GUI log.
+fn response_summary(wire: &[u8]) -> String {
+    let Ok(reply) = Message::from_vec(wire) else {
+        return "unparseable response".into();
+    };
+    let Some(q) = reply.queries().first() else {
+        return format!("status={}", reply.response_code());
+    };
+    let mut ips = reply
+        .answers()
+        .iter()
+        .filter_map(|record| match record.data()? {
+            RData::A(ip) => Some(ip.0.to_string()),
+            RData::AAAA(ip) => Some(ip.0.to_string()),
+            _ => None,
+        });
+    let mut addresses = ips.by_ref().take(8).collect::<Vec<_>>().join(",");
+    if ips.next().is_some() {
+        addresses.push_str(",...");
+    }
+    if addresses.is_empty() {
+        addresses.push('-');
+    }
+    format!(
+        "{} {} status={} addresses={}",
+        q.name().to_ascii(),
+        q.query_type(),
+        reply.response_code(),
+        addresses
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hickory_proto::{
+        op::{Query, ResponseCode},
+        rr::{
+            Name, Record, RecordType,
+            rdata::{A, AAAA, TXT},
+        },
+    };
+
+    #[test]
+    fn logs_addresses_and_status_without_txt_contents() {
+        let mut reply = Message::new();
+        let name = Name::from_ascii("example.com.").unwrap();
+        reply.add_query(Query::query(name.clone(), RecordType::A));
+        for data in [
+            RData::A(A(Ipv4Addr::LOCALHOST)),
+            RData::AAAA(AAAA(Ipv6Addr::LOCALHOST)),
+            RData::TXT(TXT::new(vec!["private".into()])),
+        ] {
+            reply.add_answer(Record::from_rdata(name.clone(), 60, data));
+        }
+        let text = response_summary(&reply.to_vec().unwrap());
+        assert!(text.contains("example.com. A") && text.contains("127.0.0.1,::1"));
+        assert!(!text.contains("private"));
+        reply.take_answers();
+        reply.set_response_code(ResponseCode::NXDomain);
+        let text = response_summary(&reply.to_vec().unwrap());
+        assert!(text.contains("addresses=-"));
+        assert!(text.contains(&ResponseCode::NXDomain.to_string()));
     }
 }

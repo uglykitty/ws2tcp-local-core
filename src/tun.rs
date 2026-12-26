@@ -133,6 +133,23 @@ async fn run(
         fake_ip,
         ..
     } = config;
+    // Windows also uses Wintun DNS for our own transport lookups. Returning
+    // a synthetic gateway address would send the tunnel back into itself.
+    #[cfg(windows)]
+    if let Some(pool) = resolver.as_ref().and_then(|r| r.pool.as_ref()) {
+        let url = url::Url::parse(gateway.0.gateway.base())?;
+        let mut pool = pool.lock().unwrap();
+        for host in [
+            url.host_str(),
+            gateway.0.upstream_proxy.as_ref().map(|p| p.endpoint().0),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            pool.transport_hosts
+                .push(host.trim_end_matches('.').to_ascii_lowercase());
+        }
+    }
     let hops = gateway.next_hops().await?;
     for hop in &hops {
         let ip = hop.ip().to_canonical();
@@ -150,6 +167,7 @@ async fn run(
         address,
         address6,
         fake_ip,
+        gateway.0.routing_rules.is_global(),
         &hops,
         resolver.as_ref().map(|r| r.upstream),
         gateway.0.upstream_proxy.is_some(),
@@ -166,27 +184,23 @@ async fn run(
     serve(&dev, gateway, resolver).await
 }
 
-// Both address families apply the same forwarding policy after restoring the name.
-async fn target(
-    gateway: &GatewayForwarder,
-    dst: SocketAddr,
-    resolver: Option<&Resolver>,
-    name: Option<&str>,
-) -> Result<TunTarget> {
+fn proxy_real_ip(gateway: &GatewayForwarder, dst: SocketAddr, fake_ip: bool) -> bool {
+    if fake_ip {
+        gateway.0.routing_rules.is_global()
+    } else {
+        gateway.should_proxy(&dst.ip().to_string())
+    }
+}
+
+// A lease records the DNS decision even if the rules change before connect.
+fn target(dst: SocketAddr, name: Option<&str>, proxy_real: impl FnOnce() -> bool) -> TunTarget {
     if let Some(host) = name {
-        if gateway.should_proxy(host) {
-            return Ok(TunTarget::Domain(host.to_owned(), dst.port()));
-        }
-        let ip = resolver
-            .context("missing DNS upstream")?
-            .real_ip(host, dst.is_ipv6())
-            .await?;
-        return Ok(TunTarget::Direct(SocketAddr::new(ip, dst.port())));
+        TunTarget::Domain(host.to_owned(), dst.port())
+    } else if proxy_real() {
+        TunTarget::Gateway(dst)
+    } else {
+        TunTarget::Direct(dst)
     }
-    if !gateway.should_proxy(&dst.ip().to_string()) {
-        return Ok(TunTarget::Direct(dst));
-    }
-    Ok(TunTarget::Gateway(dst))
 }
 
 async fn serve(
@@ -231,6 +245,7 @@ async fn serve(
         bail!("UDP reply channel closed")
     };
     tokio::pin!(udp_output);
+    let fake_ip = resolver.as_ref().is_some_and(|r| r.pool.is_some());
     let mut tasks = JoinSet::new();
     loop {
         tokio::select! {
@@ -253,10 +268,10 @@ async fn serve(
                     tasks.spawn(async move {
                         let result = async {
                             if let Some(dns) = &dns && dst.port() == 53 {
-                                return dns.tcp(stream).await;
+                                return dns.tcp(stream, &gateway.0.routing_rules).await;
                             }
                             let lease = dns.as_ref().map(|d| d.lease(dst)).transpose()?.flatten();
-                            let route = target(&gateway, dst, dns.as_ref(), lease.as_deref()).await?;
+                            let route = target(dst, lease.as_deref(), || proxy_real_ip(&gateway, dst, fake_ip));
                             #[cfg(windows)]
                             if let TunTarget::Direct(addr) = route && !outbound.via_proxy {
                                 return outbound.tcp(stream, addr).await;
@@ -271,10 +286,11 @@ async fn serve(
                 if let Some(dns) = &resolver && dst.port() == 53 {
                     if tasks.len() < MAX_FLOWS {
                         let dns = dns.clone();
+                        let rules = gateway.0.routing_rules.clone();
                         let tx = tx.clone();
                         tasks.spawn(async move {
                             let result = async {
-                                let reply = dns.answer(&data, false).await?;
+                                let reply = dns.answer(&data, false, &rules).await?;
                                 tx.send((reply, dst, src)).await?;
                                 Ok(())
                             }.await;
@@ -294,7 +310,7 @@ async fn serve(
                     tasks.spawn(async move {
                         let result = async {
                             let lease = dns.as_ref().map(|d| d.lease(dst)).transpose()?.flatten();
-                            let route = target(&gateway, dst, dns.as_ref(), lease.as_deref()).await?;
+                            let route = target(dst, lease.as_deref(), || proxy_real_ip(&gateway, dst, fake_ip));
                             #[cfg(windows)]
                             if let TunTarget::Direct(addr) = route {
                                 return outbound.udp(addr, inbound, |bytes| async {
@@ -321,6 +337,18 @@ async fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn leases_keep_the_dns_decision_and_real_addresses_follow_mode() {
+        for dst in ["192.0.2.1:443", "[2001:db8::1]:443"] {
+            let addr = dst.parse().unwrap();
+            assert!(matches!(target(addr, None, || false), TunTarget::Direct(ip) if ip == addr));
+            assert!(matches!(target(addr, None, || true), TunTarget::Gateway(ip) if ip == addr));
+            assert!(
+                matches!(target(addr, Some("proxy.test"), || panic!("rule recheck")), TunTarget::Domain(host,443) if host == "proxy.test")
+            );
+        }
+    }
 
     #[tokio::test]
     async fn spawnable_service_rejects_invalid_config_before_network_setup() -> Result<()> {

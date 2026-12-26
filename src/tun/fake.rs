@@ -15,14 +15,16 @@ use hickory_proto::{
     },
 };
 
-const BASE: u32 = 0xc6120000;
+pub(super) const BASE: u32 = 0xc6120000;
+#[cfg(windows)]
+pub(super) const DNS_PEER: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 2);
 const SIZE: u32 = 1 << 17;
 const TTL: u32 = 60;
 const RETENTION: Duration = Duration::from_secs(600);
 
 #[cfg(target_os = "linux")]
 pub(super) const PREFIX6: &str = "fd53:7773:3274::/111";
-const BASE6: u128 = Ipv6Addr::new(0xfd53, 0x7773, 0x3274, 0, 0, 0, 0, 0).to_bits();
+pub(super) const BASE6: u128 = Ipv6Addr::new(0xfd53, 0x7773, 0x3274, 0, 0, 0, 0, 0).to_bits();
 
 // Both families use the same 17-bit index so a domain has one lease.
 fn key(ip: IpAddr) -> Option<Ipv4Addr> {
@@ -49,6 +51,7 @@ struct Lease {
 pub(super) struct Pool {
     interface: Ipv4Addr,
     interface6: Ipv6Addr,
+    pub(super) transport_hosts: Vec<String>,
     next: u32,
     by_name: HashMap<String, Ipv4Addr>,
     leases: HashMap<Ipv4Addr, Lease>,
@@ -59,6 +62,7 @@ impl Pool {
         Self {
             interface,
             interface6,
+            transport_hosts: Vec::new(),
             next: rand::random_range(1..SIZE - 1),
             by_name: HashMap::new(),
             leases: HashMap::new(),
@@ -73,6 +77,10 @@ impl Pool {
         for _ in 1..SIZE - 1 {
             let ip = Ipv4Addr::from(BASE + self.next);
             self.next = self.next % (SIZE - 2) + 1;
+            #[cfg(windows)]
+            if ip == DNS_PEER {
+                continue;
+            }
             if ip == self.interface || paired(ip) == self.interface6 {
                 continue;
             }
@@ -102,7 +110,11 @@ impl Pool {
             .then(|| lease.name.clone())
     }
 
-    pub fn answer(&mut self, data: &[u8]) -> Result<Option<Vec<u8>>> {
+    pub fn answer(
+        &mut self,
+        data: &[u8],
+        should_proxy: impl FnOnce(&str) -> bool,
+    ) -> Result<Option<Vec<u8>>> {
         let request = Message::from_vec(data)?;
         ensure!(
             request.message_type() == MessageType::Query
@@ -114,6 +126,7 @@ impl Pool {
         let name = q.name();
         let host = name.to_ascii().trim_end_matches('.').to_ascii_lowercase();
         if q.query_class() != DNSClass::IN
+            || self.transport_hosts.contains(&host)
             || name.is_localhost()
             || !host.contains('.')
             || host.ends_with(".local")
@@ -123,6 +136,10 @@ impl Pool {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b))
         {
+            return Ok(None);
+        }
+        // Reverse lookups use the existing lease, not the current domain rules.
+        if q.query_type() != RecordType::PTR && !should_proxy(&host) {
             return Ok(None);
         }
         let mut reply = Message::new();
@@ -180,7 +197,7 @@ mod tests {
         query
             .set_id(921)
             .add_query(Query::query(Name::from_ascii(name).unwrap(), kind));
-        let wire = pool.answer(&query.to_vec().unwrap()).unwrap()?;
+        let wire = pool.answer(&query.to_vec().unwrap(), |_| true).unwrap()?;
         let reply = Message::from_vec(&wire).unwrap();
         assert_eq!(reply.id(), 921);
         assert_eq!(reply.queries(), query.queries());
@@ -193,6 +210,9 @@ mod tests {
         pool.next = 1;
         let now = Instant::now();
         let ip = pool.allocate("first.test", now).unwrap();
+        #[cfg(windows)]
+        assert_eq!(ip, Ipv4Addr::from(BASE + 3));
+        #[cfg(not(windows))]
         assert_eq!(ip, Ipv4Addr::from(BASE + 2));
         let active = pool.lookup(ip.into()).unwrap();
         pool.next = 2;
@@ -203,6 +223,38 @@ mod tests {
         assert_eq!(pool.allocate("third.test", later), Some(ip));
         assert!(!pool.by_name.contains_key("first.test"));
         assert_eq!(pool.lookup(ip.into()).as_deref(), Some("third.test"));
+    }
+
+    #[test]
+    fn auto_only_synthesizes_matching_names() {
+        let mut pool = Pool::new(Ipv4Addr::from(BASE + 1), super::super::DEFAULT_V6);
+        for kind in [
+            RecordType::A,
+            RecordType::AAAA,
+            RecordType::HTTPS,
+            RecordType::SVCB,
+        ] {
+            for (name, proxy) in [("WWW.Baidu.com.", false), ("Proxy.Test.", true)] {
+                let mut query = Message::new();
+                query.add_query(Query::query(Name::from_ascii(name).unwrap(), kind));
+                let answer = pool
+                    .answer(&query.to_vec().unwrap(), |host| host == "proxy.test")
+                    .unwrap();
+                assert_eq!(answer.is_some(), proxy);
+            }
+        }
+        assert_eq!(pool.leases.len(), 1);
+        assert!(!pool.by_name.contains_key("www.baidu.com"));
+    }
+
+    #[test]
+    fn transport_names_are_forwarded_without_synthesis() {
+        let mut pool = Pool::new(Ipv4Addr::from(BASE + 1), super::super::DEFAULT_V6);
+        pool.transport_hosts.push("gateway.test".into());
+        for ty in [RecordType::A, RecordType::AAAA] {
+            assert!(ask(&mut pool, "Gateway.Test.", ty).is_none());
+            assert!(ask(&mut pool, "other.test.", ty).is_some());
+        }
     }
 
     #[test]
@@ -240,7 +292,7 @@ mod tests {
         for name in ["printer.local.", "nas.lan.", "localhost.", "printer."] {
             assert!(ask(&mut pool, name, RecordType::A).is_none());
         }
-        assert!(pool.answer(&[0; 12]).is_err());
+        assert!(pool.answer(&[0; 12], |_| true).is_err());
         assert!(pool.leases.is_empty());
     }
 }

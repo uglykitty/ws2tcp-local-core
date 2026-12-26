@@ -53,7 +53,7 @@ pub(super) fn best(ip: IpAddr) -> io::Result<MIB_IPFORWARD_ROW2> {
 fn check_prefix(prefix: IP_ADDRESS_PREFIX, fake_ip: bool) -> Result<()> {
     let len = prefix.PrefixLength;
     ensure!(
-        len != 1,
+        fake_ip || len != 1,
         "existing split default route conflicts with Wintun"
     );
     if !fake_ip {
@@ -107,7 +107,7 @@ impl Routes {
             row.NextHop = next;
             // A host exception lives on the uplink, so removing Wintun alone
             // cannot clean it up after an ungraceful process termination.
-            if len > 1 {
+            if matches!(len, 32 | 128) {
                 row.ValidLifetime = 120;
                 row.PreferredLifetime = 120;
             }
@@ -136,7 +136,7 @@ impl Routes {
 
     pub(super) fn renew_bypasses(&self) -> Result<()> {
         for row in &self.0 {
-            if row.DestinationPrefix.PrefixLength > 1 {
+            if matches!(row.DestinationPrefix.PrefixLength, 32 | 128) {
                 // SAFETY: this is a fully initialized row installed by add().
                 status(unsafe { SetIpForwardEntry2(row) }).context("renew Windows bypass route")?;
             }
@@ -144,7 +144,13 @@ impl Routes {
         Ok(())
     }
 
-    pub(super) fn configure(&mut self, index: u32, v4: Ipv4Addr, v6: Ipv6Addr) -> Result<()> {
+    pub(super) fn configure(
+        &mut self,
+        index: u32,
+        v4: Ipv4Addr,
+        v6: Ipv6Addr,
+        intercept_dns: bool,
+    ) -> Result<()> {
         for ip in [IpAddr::V4(v4), IpAddr::V6(v6)] {
             // SAFETY: the new Wintun adapter owns both interface rows and addresses.
             // Closing the adapter removes even a partially configured address set.
@@ -155,6 +161,10 @@ impl Routes {
                 iface.Family = if ip.is_ipv4() { AF_INET } else { AF_INET6 };
                 status(GetIpInterfaceEntry(&mut iface)).context("read Wintun interface")?;
                 iface.NlMtu = 1500;
+                if intercept_dns {
+                    iface.UseAutomaticMetric = 0;
+                    iface.Metric = 1;
+                }
                 iface.DadTransmits = 0;
                 if ip.is_ipv4() {
                     iface.SitePrefixLength = 0;
@@ -170,6 +180,25 @@ impl Routes {
                     .with_context(|| format!("assign {ip}"))?;
             }
         }
+        Ok(())
+    }
+
+    pub(super) fn fake_ranges(&mut self, index: u32) -> Result<()> {
+        self.add(
+            index,
+            Ipv4Addr::from(fake::BASE).into(),
+            15,
+            sockaddr(Ipv4Addr::UNSPECIFIED.into()),
+        )?;
+        self.add(
+            index,
+            Ipv6Addr::from(fake::BASE6).into(),
+            111,
+            sockaddr(Ipv6Addr::UNSPECIFIED.into()),
+        )
+    }
+
+    pub(super) fn split_defaults(&mut self, index: u32) -> Result<()> {
         for base in [0, 1u32 << 31] {
             self.add(
                 index,
@@ -216,6 +245,7 @@ mod tests {
             assert!(check_prefix(prefix, false).is_ok());
             prefix.PrefixLength = 1;
             assert!(check_prefix(prefix, false).is_err());
+            assert!(check_prefix(prefix, true).is_ok());
             prefix.PrefixLength = 0;
             assert!(check_prefix(prefix, true).is_ok());
         }
