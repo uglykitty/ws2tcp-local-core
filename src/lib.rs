@@ -31,3 +31,6 @@ pub use settings::{
 #[cfg(all(feature = "tun", any(target_os = "linux", windows)))]
 pub use tun::{TunConfig, run_proxy_with_tun};
 pub use upstream::UpstreamProxy;
+
+#[cfg(all(windows, feature = "tun-service"))]
+pub use tun::broker;

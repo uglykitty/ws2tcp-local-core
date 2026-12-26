@@ -5,6 +5,8 @@ mod resolver;
 #[cfg(windows)]
 mod windows;
 use resolver::Resolver;
+#[cfg(all(windows, feature = "tun-service"))]
+pub use windows::broker;
 
 use crate::{
     Http3Mode, ProxyMode, Settings,
@@ -41,6 +43,9 @@ pub struct TunConfig {
     pub fake_ip: bool,
     /// Also start the HTTP proxy on the configured listen address.
     pub enable_http: bool,
+    /// Delegate only adapter and route operations to the installed Windows service.
+    #[cfg(all(windows, feature = "tun-service"))]
+    pub use_service: bool,
 }
 
 const DEFAULT_V6: Ipv6Addr = Ipv6Addr::new(0xfd53, 0x7773, 0x3274, 0, 0, 0, 0, 1);
@@ -53,6 +58,8 @@ impl Default for TunConfig {
             upstream: None,
             fake_ip: false,
             enable_http: true,
+            #[cfg(all(windows, feature = "tun-service"))]
+            use_service: false,
         }
     }
 }
@@ -132,6 +139,10 @@ async fn run(
             "TUN would capture gateway or upstream {ip}"
         );
     }
+    #[cfg(all(windows, feature = "tun-service"))]
+    if config.use_service {
+        return broker::run(config, gateway, resolver, hops).await;
+    }
     #[cfg(windows)]
     let dev = windows::open(
         address,
@@ -147,7 +158,7 @@ async fn run(
     #[cfg(windows)]
     tokio::select! {
         result = dev.maintain(&gateway) => result,
-        result = serve(&dev, gateway.clone(), resolver) => result,
+        result = serve(&dev, gateway.clone(), resolver, dev.outbound) => result,
     }
     #[cfg(target_os = "linux")]
     serve(&dev, gateway, resolver).await
@@ -177,13 +188,11 @@ async fn target(
 }
 
 async fn serve(
-    #[cfg(windows)] dev: &windows::Device,
-    #[cfg(target_os = "linux")] dev: &impl PacketDevice,
+    dev: &impl PacketDevice,
     gateway: GatewayForwarder,
     resolver: Option<Resolver>,
+    #[cfg(windows)] outbound: windows::outbound::Outbound,
 ) -> Result<()> {
-    #[cfg(windows)]
-    let outbound = dev.outbound;
     let (stack, runner, udp, tcp) = StackBuilder::default()
         .mtu(1500)
         .enable_tcp(true)

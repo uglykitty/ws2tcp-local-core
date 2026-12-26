@@ -1,5 +1,7 @@
 //! Wintun owns the temporary interface. IP Helper owns its active-store routes.
-mod outbound;
+#[cfg(feature = "tun-service")]
+pub mod broker;
+pub(super) mod outbound;
 mod routes;
 
 use anyhow::{Context, Result, ensure};
@@ -88,19 +90,24 @@ impl Device {
         loop {
             self.routes.renew_bypasses()?;
             tokio::time::sleep(std::time::Duration::from_secs(30)).await;
-            // A DNS rotation must not turn the tunnel transport into its own input.
-            if let Ok(Ok(hops)) =
-                tokio::time::timeout(std::time::Duration::from_secs(5), gateway.next_hops()).await
-            {
-                for hop in hops {
-                    ensure!(
-                        routes::best(hop.ip().to_canonical())?.InterfaceIndex != index,
-                        "gateway route changed to Wintun; restart to refresh bypasses"
-                    );
-                }
-            }
+            check_gateway(index, gateway).await?;
         }
     }
+}
+
+async fn check_gateway(index: u32, gateway: &crate::service::GatewayForwarder) -> Result<()> {
+    // A DNS rotation must not turn the tunnel transport into its own input.
+    if let Ok(Ok(hops)) =
+        tokio::time::timeout(std::time::Duration::from_secs(5), gateway.next_hops()).await
+    {
+        for hop in hops {
+            ensure!(
+                routes::best(hop.ip().to_canonical())?.InterfaceIndex != index,
+                "gateway route changed to Wintun; restart to refresh bypasses"
+            );
+        }
+    }
+    Ok(())
 }
 
 impl Drop for Device {
