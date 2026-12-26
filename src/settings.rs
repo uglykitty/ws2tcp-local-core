@@ -148,6 +148,14 @@ pub struct SettingsOverrides {
 
 impl Settings {
     pub fn resolve(overrides: SettingsOverrides) -> Result<Self> {
+        Self::resolve_with_default_mode(overrides, ProxyMode::Auto)
+    }
+
+    /// Use a different fallback only when neither CLI nor file specifies a mode.
+    pub fn resolve_with_default_mode(
+        overrides: SettingsOverrides,
+        mode: ProxyMode,
+    ) -> Result<Self> {
         let (file_settings, config_dir) = match &overrides.config {
             Some(path) => (
                 read_file_settings(path)?,
@@ -203,7 +211,7 @@ impl Settings {
             proxy_mode: overrides
                 .proxy_mode
                 .or(file_settings.proxy_mode)
-                .unwrap_or(ProxyMode::Auto),
+                .unwrap_or(mode),
             insecure: if overrides.insecure {
                 true
             } else {

@@ -67,7 +67,42 @@ pub(crate) struct Config {
 #[derive(Clone)]
 pub struct GatewayForwarder(pub(crate) Arc<Config>);
 
+/// Destination selected after resolving the original TUN packet's address.
+pub enum TunTarget {
+    Gateway(SocketAddr),
+    Domain(String, u16),
+    Direct(SocketAddr),
+}
+
+impl From<SocketAddr> for TunTarget {
+    fn from(addr: SocketAddr) -> Self {
+        Self::Gateway(addr)
+    }
+}
+
+impl TunTarget {
+    fn authority(&self) -> Result<String> {
+        match self {
+            Self::Gateway(addr) | Self::Direct(addr) => Ok(addr.to_string()),
+            Self::Domain(name, port) => {
+                anyhow::ensure!(
+                    !name.is_empty()
+                        && name
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b)),
+                    "invalid tunnel hostname"
+                );
+                Ok(format!("{name}:{port}"))
+            }
+        }
+    }
+}
+
 impl GatewayForwarder {
+    pub fn should_proxy(&self, host: &str) -> bool {
+        self.0.routing_rules.should_proxy_host(host)
+    }
+
     /// Resolve the next hop before installing any routes that could capture it.
     pub async fn next_hops(&self) -> Result<Vec<SocketAddr>> {
         let url = url::Url::parse(self.0.gateway.base())?;
@@ -87,21 +122,36 @@ impl GatewayForwarder {
 
     pub async fn tcp(
         &self,
-        client: impl AsyncRead + AsyncWrite + Unpin,
-        target: SocketAddr,
+        mut client: impl AsyncRead + AsyncWrite + Unpin,
+        target: impl Into<TunTarget>,
     ) -> Result<()> {
-        let url = self.0.gateway.target_url(&target.to_string());
+        let target = target.into();
+        if let TunTarget::Direct(addr) = target {
+            let mut upstream = match &self.0.upstream_proxy {
+                Some(proxy) => proxy.connect(&addr.ip().to_string(), addr.port()).await?,
+                None => TcpStream::connect(addr).await?,
+            };
+            copy_bidirectional(&mut client, &mut upstream).await?;
+            return Ok(());
+        }
+        let url = self.0.gateway.target_url(&target.authority()?);
         let websocket = connect_gateway(&self.0, &url).await?;
         proxy(client, websocket, Vec::new(), self.0.buffer_size).await
     }
 
     pub async fn udp<F: Future<Output = Result<()>>>(
         &self,
-        target: SocketAddr,
+        target: impl Into<TunTarget>,
         inbound: mpsc::Receiver<Vec<u8>>,
         respond: impl FnMut(Vec<u8>) -> F,
     ) -> Result<()> {
-        run_udp_target_gateway(&self.0, &target.to_string(), inbound, "tun", respond).await
+        let target = target.into();
+        let authority = target.authority()?;
+        if matches!(target, TunTarget::Direct(_)) {
+            run_udp_target_direct(&authority, inbound, "tun", respond).await
+        } else {
+            run_udp_target_gateway(&self.0, &authority, inbound, "tun", respond).await
+        }
     }
 }
 
@@ -638,21 +688,15 @@ async fn run_udp_target(
     let authority = format!("{host}:{port}");
     let should_proxy = config.routing_rules.should_proxy_host(&host);
 
+    let socket = &relay_socket;
+    let host = &host;
+    let respond = |bytes: Vec<u8>| async move {
+        send_udp_datagram_to_client(socket, host, port, &bytes, client_addr).await
+    };
     let result = if should_proxy {
-        let socket = &relay_socket;
-        let host = &host;
-        run_udp_target_gateway(
-            &config,
-            &authority,
-            inbound,
-            "socks5-udp",
-            |bytes| async move {
-                send_udp_datagram_to_client(socket, host, port, &bytes, client_addr).await
-            },
-        )
-        .await
+        run_udp_target_gateway(&config, &authority, inbound, "socks5-udp", respond).await
     } else {
-        run_udp_target_direct(&host, port, &authority, inbound, &relay_socket, client_addr).await
+        run_udp_target_direct(&authority, inbound, "socks5-udp", respond).await
     };
 
     if let Err(err) = result {
@@ -729,15 +773,13 @@ async fn run_udp_target_gateway<F: Future<Output = Result<()>>>(
 /// upstream proxy when one is configured for the token/control-plane connections. A UDP
 /// upstream proxy is not something this codebase supports, so a direct UDP destination
 /// always goes out from this machine's own network interface.
-async fn run_udp_target_direct(
-    host: &str,
-    port: u16,
+async fn run_udp_target_direct<F: Future<Output = Result<()>>>(
     authority: &str,
     mut inbound: mpsc::Receiver<Vec<u8>>,
-    relay_socket: &UdpSocket,
-    client_addr: SocketAddr,
+    kind: &'static str,
+    mut respond: impl FnMut(Vec<u8>) -> F,
 ) -> Result<()> {
-    info!(target = %format_args!("udp:{authority}"), kind = "socks5-udp", "direct UDP request");
+    info!(target = %format_args!("udp:{authority}"), kind, "direct UDP request");
 
     let resolved = tokio::net::lookup_host(authority)
         .await
@@ -775,7 +817,7 @@ async fn run_udp_target_direct(
                     break;
                 };
                 let n = read_result.context("read udp datagram from direct upstream failed")?;
-                send_udp_datagram_to_client(relay_socket, host, port, &upstream_buffer[..n], client_addr).await?;
+                respond(upstream_buffer[..n].to_vec()).await?;
             }
         }
     }

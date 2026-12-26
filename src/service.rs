@@ -50,7 +50,7 @@ pub async fn run_proxy_with_updates(
     .await
 }
 
-pub use crate::tunnel::GatewayForwarder;
+pub use crate::tunnel::{GatewayForwarder, TunTarget};
 
 /// Run an additional in-process ingress with the same authenticated gateway.
 /// It starts after the listeners bind and is dropped when the service stops.
