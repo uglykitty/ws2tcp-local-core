@@ -2,6 +2,7 @@ mod fake;
 #[cfg(target_os = "linux")]
 mod linux;
 mod resolver;
+mod system_dns;
 #[cfg(windows)]
 mod windows;
 use resolver::Resolver;
@@ -37,9 +38,9 @@ pub struct TunConfig {
     pub address: Ipv4Addr,
     /// Local IPv6 address of the temporary adapter.
     pub address6: Ipv6Addr,
-    /// Intercept port 53 and use this resolver. None leaves DNS untouched.
-    pub upstream: Option<SocketAddr>,
-    /// Synthesize DNS addresses and restore names before routing. Requires an upstream.
+    /// Intercept port 53 using the system DNS snapshot. Fake-IP implies interception.
+    pub dns_hijack: bool,
+    /// Synthesize DNS addresses and restore names before routing.
     pub fake_ip: bool,
     /// Also start the HTTP proxy on the configured listen address.
     pub enable_http: bool,
@@ -55,7 +56,7 @@ impl Default for TunConfig {
         Self {
             address: Ipv4Addr::new(198, 18, 0, 1),
             address6: DEFAULT_V6,
-            upstream: None,
+            dns_hijack: false,
             fake_ip: false,
             enable_http: true,
             #[cfg(all(windows, feature = "tun-service"))]
@@ -91,14 +92,10 @@ impl TunConfig {
         let Self {
             address,
             address6,
-            upstream,
+            dns_hijack,
             fake_ip,
             ..
         } = self;
-        ensure!(
-            !fake_ip || upstream.is_some(),
-            "Fake-IP requires a TUN DNS upstream"
-        );
         ensure!(
             !address.is_unspecified()
                 && !address.is_loopback()
@@ -114,9 +111,14 @@ impl TunConfig {
                 && address6.to_ipv4_mapped().is_none(),
             "invalid IPv6 TUN address {address6}"
         );
-        upstream
-            .map(|server| Resolver::new(server, fake_ip, address, address6))
-            .transpose()
+        if !dns_hijack && !fake_ip {
+            return Ok(None);
+        }
+        let server = system_dns::servers()?
+            .into_iter()
+            .find_map(|server| Resolver::new(server, fake_ip, address, address6).ok())
+            .context("no usable system DNS server for TUN")?;
+        Ok(Some(server))
     }
 }
 
@@ -149,7 +151,7 @@ async fn run(
         address6,
         fake_ip,
         &hops,
-        config.upstream,
+        resolver.as_ref().map(|r| r.upstream),
         gateway.0.upstream_proxy.is_some(),
     )?;
     #[cfg(target_os = "linux")]
@@ -324,7 +326,7 @@ mod tests {
     async fn spawnable_service_rejects_invalid_config_before_network_setup() -> Result<()> {
         let settings = Settings::resolve(crate::SettingsOverrides::default())?;
         let config = TunConfig {
-            fake_ip: true,
+            address: Ipv4Addr::UNSPECIFIED,
             ..TunConfig::default()
         };
         let (_, modes) = mpsc::unbounded_channel();
@@ -337,7 +339,12 @@ mod tests {
             http3,
         ))
         .await?;
-        assert!(result.unwrap_err().to_string().contains("DNS upstream"));
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("invalid TUN address")
+        );
         Ok(())
     }
 
@@ -345,12 +352,15 @@ mod tests {
     fn config_checks_dns_without_opening_an_adapter() {
         let mut config = TunConfig::default();
         assert!(config.resolver().unwrap().is_none());
-        config.fake_ip = true;
-        assert!(config.resolver().is_err());
-        config.upstream = Some("198.18.0.2:53".parse().unwrap());
-        assert!(config.resolver().is_err());
-        config.upstream = Some("192.0.2.53:53".parse().unwrap());
-        assert!(config.resolver().unwrap().is_some());
+        assert!(
+            Resolver::new(
+                "198.18.0.2:53".parse().unwrap(),
+                true,
+                config.address,
+                config.address6
+            )
+            .is_err()
+        );
         config.address6 = Ipv6Addr::LOCALHOST;
         assert!(config.resolver().is_err());
     }

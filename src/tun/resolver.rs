@@ -17,7 +17,7 @@ use tokio::{
 
 #[derive(Clone)]
 pub(super) struct Resolver {
-    upstream: SocketAddr,
+    pub(super) upstream: SocketAddr,
     pool: Option<Arc<Mutex<Pool>>>,
 }
 

@@ -30,7 +30,7 @@ pub const PIPE: &str = r"\\.\pipe\ws2tcp-local-tun-v1";
 #[serde(deny_unknown_fields)]
 struct Request {
     hops: Vec<SocketAddr>,
-    dns: Option<SocketAddr>,
+    dns_hijack: bool,
     fake_ip: bool,
 }
 
@@ -58,11 +58,11 @@ pub async fn serve_client(mut pipe: NamedPipeServer) -> Result<()> {
     let n = timeout(Duration::from_secs(5), read_frame(&mut pipe, &mut buf)).await??;
     let request: Request = serde_json::from_slice(&buf[..n])?;
     let config = TunConfig {
-        upstream: request.dns,
+        dns_hijack: request.dns_hijack,
         fake_ip: request.fake_ip,
         ..TunConfig::default()
     };
-    config.resolver()?;
+    let resolver = config.resolver()?;
     ensure!(
         (1..=64).contains(&request.hops.len()),
         "invalid route count"
@@ -83,7 +83,7 @@ pub async fn serve_client(mut pipe: NamedPipeServer) -> Result<()> {
         config.address6,
         config.fake_ip,
         &request.hops,
-        config.upstream,
+        resolver.as_ref().map(|r| r.upstream),
         false,
     ) {
         Ok(dev) => dev,
@@ -209,7 +209,7 @@ pub(in crate::tun) async fn run(
         .context("TUN service busy or unavailable")??;
     let request = serde_json::to_vec(&Request {
         hops,
-        dns: config.upstream,
+        dns_hijack: config.dns_hijack,
         fake_ip: config.fake_ip,
     })?;
     write_frame(&mut pipe, &request).await?;

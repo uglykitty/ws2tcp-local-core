@@ -30,7 +30,7 @@ Linux 需要 `/dev/net/tun` 读写权限和 `CAP_NET_ADMIN`。
 Windows 需要管理员权限，并将匹配架构的 `wintun.dll` 放到宿主程序旁。
 
 `TunConfig::default()` 同时启用 HTTP 入口和双栈网卡。要接管 53 端口查询，
-请将 `upstream` 设为可直连的 DNS 服务器地址及端口。Fake-IP 也需要此设置。
+请启用 `dns_hijack`。启动时自动读取系统 DNS，Fake-IP 会自动开启接管。
 独立的 `run_dns_forwarder` 无需启用 TUN。
 
 ```rust
