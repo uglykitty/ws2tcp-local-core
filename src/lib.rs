@@ -1,4 +1,5 @@
 mod auth;
+mod dns;
 mod gateway;
 mod gateway_check;
 mod http3;
@@ -9,9 +10,12 @@ mod session;
 pub mod settings;
 mod socks5;
 mod tls;
+#[cfg(all(feature = "tun", any(target_os = "linux", windows)))]
+mod tun;
 mod tunnel;
 mod upstream;
 
+pub use dns::run_dns_forwarder;
 pub use gateway_check::GatewayCheckError;
 pub use http3::{
     Http3ConnInfo, Http3Snapshot, Mode as Http3Mode, reset_sessions, snapshot as http3_snapshot,
@@ -24,4 +28,6 @@ pub use settings::{
     DEFAULT_RULE_REFRESH_INTERVAL_SECS, ProxyMode, Settings, SettingsOverrides,
     resolve_gfwlist_urls,
 };
+#[cfg(all(feature = "tun", any(target_os = "linux", windows)))]
+pub use tun::{TunConfig, run_proxy_with_tun};
 pub use upstream::UpstreamProxy;

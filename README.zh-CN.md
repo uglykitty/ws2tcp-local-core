@@ -21,6 +21,37 @@ run_proxy(settings, async {}).await?;
 # }
 ```
 
+## 可选的 TUN 支持
+
+在 Linux 或 Windows 上启用 Cargo 的 `tun` feature（默认关闭），即可调用
+`run_proxy_with_tun`。它与 `run_proxy_with_updates` 使用相同的停止信号和配置更新通道。
+运行时保留停止信号发送端，停止后等待任务退出再重新启动。
+Linux 需要 `/dev/net/tun` 读写权限和 `CAP_NET_ADMIN`。
+Windows 需要管理员权限，并将匹配架构的 `wintun.dll` 放到宿主程序旁。
+
+`TunConfig::default()` 同时启用 HTTP 入口和双栈网卡。要接管 53 端口查询，
+请将 `upstream` 设为可直连的 DNS 服务器地址及端口。Fake-IP 也需要此设置。
+独立的 `run_dns_forwarder` 无需启用 TUN。
+
+```rust
+use ws2tcp_local_core::{ProxyMode, Settings, SettingsOverrides, TunConfig, run_proxy_with_tun};
+
+let settings = Settings::resolve_with_default_mode(
+    SettingsOverrides::default(), ProxyMode::Global,
+)?;
+let config = TunConfig { enable_http: false, ..Default::default() };
+let (_mode_tx, mode_rx) = tokio::sync::mpsc::unbounded_channel();
+let (_http3_tx, http3_rx) = tokio::sync::mpsc::unbounded_channel();
+let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+let task = tokio::spawn(run_proxy_with_tun(
+    settings, config, async { let _ = stop_rx.await; }, mode_rx, http3_rx,
+));
+
+// 收到退出请求时
+let _ = stop_tx.send(());
+task.await??;
+```
+
 ## Gateway 认证
 
 客户端同一时间只使用一种方式向 gateway 认证，由 `Settings::auth_mode` 选择，默认是 `Token`。`Basic`（健康检查，然后每个连接发送 Basic 认证）

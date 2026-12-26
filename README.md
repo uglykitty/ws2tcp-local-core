@@ -42,6 +42,39 @@ if let Err(err) = run_proxy(settings, async {}).await {
 # }
 ```
 
+## Optional TUN support
+
+Enable the Cargo feature `tun` for Linux or Windows. It is disabled by default.
+The CLI and other callers can share `run_proxy_with_tun`, which accepts the same
+shutdown and update channels as `run_proxy_with_updates`. Keep the shutdown
+sender while running, signal it to stop, and await the task before restarting.
+Linux needs read/write access to `/dev/net/tun` and `CAP_NET_ADMIN`. Windows
+needs Administrator privileges and a matching `wintun.dll` beside the host executable.
+
+`TunConfig::default()` enables HTTP alongside the dual-stack adapter. Set
+`upstream` to a reachable DNS socket address to intercept port 53. Fake-IP
+requires this setting. The standalone `run_dns_forwarder` also works without
+the TUN feature.
+
+```rust
+use ws2tcp_local_core::{ProxyMode, Settings, SettingsOverrides, TunConfig, run_proxy_with_tun};
+
+let settings = Settings::resolve_with_default_mode(
+    SettingsOverrides::default(), ProxyMode::Global,
+)?;
+let config = TunConfig { enable_http: false, ..Default::default() };
+let (_mode_tx, mode_rx) = tokio::sync::mpsc::unbounded_channel();
+let (_http3_tx, http3_rx) = tokio::sync::mpsc::unbounded_channel();
+let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+let task = tokio::spawn(run_proxy_with_tun(
+    settings, config, async { let _ = stop_rx.await; }, mode_rx, http3_rx,
+));
+
+// On shutdown
+let _ = stop_tx.send(());
+task.await??;
+```
+
 ## Gateway authentication
 
 The client authenticates to the gateway with exactly one method at a time, chosen with
