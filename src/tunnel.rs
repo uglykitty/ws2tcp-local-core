@@ -62,6 +62,49 @@ pub(crate) struct Config {
     pub(crate) headers: Vec<(HeaderName, HeaderValue)>,
 }
 
+/// Raw streams and datagrams explicitly routed to the gateway by an ingress.
+/// No HTTP or SOCKS framing is exchanged with the caller.
+#[derive(Clone)]
+pub struct GatewayForwarder(pub(crate) Arc<Config>);
+
+impl GatewayForwarder {
+    /// Resolve the next hop before installing any routes that could capture it.
+    pub async fn next_hops(&self) -> Result<Vec<SocketAddr>> {
+        let url = url::Url::parse(self.0.gateway.base())?;
+        let (host, port) = match &self.0.upstream_proxy {
+            Some(proxy) => proxy.endpoint(),
+            None => (
+                url.host_str().context("gateway has no host")?,
+                url.port_or_known_default().context("missing port")?,
+            ),
+        };
+        Ok(
+            tokio::net::lookup_host((host.trim_matches(['[', ']']), port))
+                .await?
+                .collect(),
+        )
+    }
+
+    pub async fn tcp(
+        &self,
+        client: impl AsyncRead + AsyncWrite + Unpin,
+        target: SocketAddr,
+    ) -> Result<()> {
+        let url = self.0.gateway.target_url(&target.to_string());
+        let websocket = connect_gateway(&self.0, &url).await?;
+        proxy(client, websocket, Vec::new(), self.0.buffer_size).await
+    }
+
+    pub async fn udp<F: Future<Output = Result<()>>>(
+        &self,
+        target: SocketAddr,
+        inbound: mpsc::Receiver<Vec<u8>>,
+        respond: impl FnMut(Vec<u8>) -> F,
+    ) -> Result<()> {
+        run_udp_target_gateway(&self.0, &target.to_string(), inbound, "tun", respond).await
+    }
+}
+
 /// How to acknowledge a tunneled connection to the client, which differs by the
 /// listening protocol: HTTP CONNECT and SOCKS5 both need an explicit reply before
 /// bytes start flowing, while an ordinary HTTP proxy request has no such reply of
@@ -596,14 +639,16 @@ async fn run_udp_target(
     let should_proxy = config.routing_rules.should_proxy_host(&host);
 
     let result = if should_proxy {
+        let socket = &relay_socket;
+        let host = &host;
         run_udp_target_gateway(
             &config,
-            &host,
-            port,
             &authority,
             inbound,
-            &relay_socket,
-            client_addr,
+            "socks5-udp",
+            |bytes| async move {
+                send_udp_datagram_to_client(socket, host, port, &bytes, client_addr).await
+            },
         )
         .await
     } else {
@@ -617,21 +662,19 @@ async fn run_udp_target(
 
 /// Relays one destination's UDP datagrams through the gateway, over a `/udp:` tunnel
 /// dedicated to it.
-async fn run_udp_target_gateway(
+async fn run_udp_target_gateway<F: Future<Output = Result<()>>>(
     config: &Config,
-    host: &str,
-    port: u16,
     authority: &str,
     mut inbound: mpsc::Receiver<Vec<u8>>,
-    relay_socket: &UdpSocket,
-    client_addr: SocketAddr,
+    kind: &'static str,
+    mut respond: impl FnMut(Vec<u8>) -> F,
 ) -> Result<()> {
     let ws_url = config.gateway.target_url_udp(authority);
 
     let websocket = connect_gateway(config, &ws_url).await?;
     info!(
         target = %format_args!("udp:{authority}"),
-        kind = "socks5-udp",
+        kind,
         transport = gateway_transport(&websocket),
         "proxying UDP request"
     );
@@ -659,10 +702,10 @@ async fn run_udp_target_gateway(
                 };
                 match message {
                     Some(Ok(Message::Binary(bytes))) => {
-                        send_udp_datagram_to_client(relay_socket, host, port, &bytes, client_addr).await?;
+                        respond(bytes.to_vec()).await?;
                     }
                     Some(Ok(Message::Text(text))) => {
-                        send_udp_datagram_to_client(relay_socket, host, port, text.as_bytes(), client_addr).await?;
+                        respond(text.as_bytes().to_vec()).await?;
                     }
                     Some(Ok(Message::Ping(payload))) => {
                         ws_writer.send(Message::Pong(payload)).await.context("send websocket pong failed")?;
@@ -766,13 +809,13 @@ async fn write_http_error(client: &mut TcpStream, status: &str) -> Result<()> {
 }
 
 async fn proxy(
-    client: TcpStream,
+    client: impl AsyncRead + AsyncWrite + Unpin,
     websocket: GatewayWebSocket,
     initial_client_bytes: Vec<u8>,
     buffer_size: usize,
 ) -> Result<()> {
     let (mut ws_writer, mut ws_reader) = websocket.split();
-    let (mut client_reader, mut client_writer) = client.into_split();
+    let (mut client_reader, mut client_writer) = tokio::io::split(client);
     let mut client_buffer = vec![0_u8; buffer_size];
 
     if !initial_client_bytes.is_empty() {

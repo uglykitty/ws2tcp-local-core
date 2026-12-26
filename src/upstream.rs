@@ -57,6 +57,10 @@ pub struct UpstreamProxy {
 }
 
 impl UpstreamProxy {
+    pub(crate) fn endpoint(&self) -> (&str, u16) {
+        (&self.host, self.port)
+    }
+
     /// Parses `http://`, `socks5://` or `socks5h://` URLs.
     pub fn parse(input: &str) -> Result<Self> {
         let input = input.trim();

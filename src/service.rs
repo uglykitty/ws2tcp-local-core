@@ -36,8 +36,31 @@ pub async fn run_proxy_with_mode_updates(
 pub async fn run_proxy_with_updates(
     settings: Settings,
     shutdown: impl Future<Output = ()>,
+    mode_updates: mpsc::UnboundedReceiver<crate::ProxyMode>,
+    http3_updates: mpsc::UnboundedReceiver<Http3Mode>,
+) -> Result<()> {
+    run_with_ingress(
+        settings,
+        shutdown,
+        mode_updates,
+        http3_updates,
+        true,
+        |_| std::future::pending(),
+    )
+    .await
+}
+
+pub use crate::tunnel::GatewayForwarder;
+
+/// Run an additional in-process ingress with the same authenticated gateway.
+/// It starts after the listeners bind and is dropped when the service stops.
+pub async fn run_with_ingress<F: Future<Output = Result<()>>>(
+    settings: Settings,
+    shutdown: impl Future<Output = ()>,
     mut mode_updates: mpsc::UnboundedReceiver<crate::ProxyMode>,
     mut http3_updates: mpsc::UnboundedReceiver<Http3Mode>,
+    enable_http: bool,
+    ingress: impl FnOnce(GatewayForwarder) -> F,
 ) -> Result<()> {
     let _ = rustls::crypto::ring::default_provider().install_default();
 
@@ -142,10 +165,19 @@ pub async fn run_proxy_with_updates(
             }
         }
     });
-    let listener = TcpListener::bind(settings.listen)
-        .await
-        .map_err(|err| anyhow!("failed to bind {}: {err}", settings.listen))?;
-    let listen_addr = listener.local_addr().unwrap_or(settings.listen);
+    let listener = if enable_http {
+        Some(
+            TcpListener::bind(settings.listen)
+                .await
+                .map_err(|err| anyhow!("failed to bind {}: {err}", settings.listen))?,
+        )
+    } else {
+        None
+    };
+    let listen_addr = listener
+        .as_ref()
+        .map(|l| l.local_addr().unwrap_or(settings.listen).to_string())
+        .unwrap_or_else(|| "disabled".into());
 
     let socks_listener = match settings.socks_listen {
         Some(addr) => Some(
@@ -178,11 +210,13 @@ pub async fn run_proxy_with_updates(
         );
     }
 
+    let mut ingress = std::pin::pin!(ingress(GatewayForwarder(config.clone())));
     let mut shutdown = pin_shutdown(shutdown);
 
     loop {
         tokio::select! {
-            accept_result = listener.accept() => {
+            result = &mut ingress => return result,
+            accept_result = accept_optional(&listener), if listener.is_some() => {
                 let (stream, peer_addr) = accept_result
                     .map_err(|err| anyhow!("accept failed: {err}"))?;
                 let config = Arc::clone(&config);
