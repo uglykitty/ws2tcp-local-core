@@ -206,14 +206,9 @@ async fn handle_socks_udp_associate(
     peer_addr: SocketAddr,
     config: Arc<Config>,
 ) -> Result<()> {
-    let bind_addr: SocketAddr = if peer_addr.is_ipv6() {
-        "[::1]:0"
-    } else {
-        "127.0.0.1:0"
-    }
-    .parse()
-    .expect("hardcoded address is valid");
-
+    // Use the interface reached by the control connection, even for wildcard listeners.
+    let mut bind_addr = client.local_addr().context("read SOCKS5 local address")?;
+    bind_addr.set_port(0);
     let relay_socket = match UdpSocket::bind(bind_addr).await {
         Ok(socket) => socket,
         Err(err) => {
@@ -236,8 +231,7 @@ async fn handle_socks_udp_associate(
     // Senders feeding each destination's tunnel task, keyed by "host:port". Dropping a
     // sender (when this function returns) ends its task's `recv()` loop.
     let mut targets: HashMap<String, mpsc::Sender<Vec<u8>>> = HashMap::new();
-    // The first datagram's source pins the association to that client, as recommended by
-    // RFC 1928 §7; datagrams from elsewhere are ignored rather than accepted as a hijack.
+    // RFC 1928 §7: require the TCP peer IP and pin the first valid UDP source port.
     let mut client_addr: Option<SocketAddr> = None;
     let mut recv_buffer = vec![0_u8; UDP_DATAGRAM_BUFFER];
     let mut control_buffer = [0_u8; 1];
@@ -267,10 +261,10 @@ async fn handle_socks_udp_associate(
                 };
                 let (n, from) = recv_result.context("read UDP datagram from client failed")?;
 
-                match client_addr {
-                    Some(expected) if expected != from => continue,
-                    Some(_) => {}
-                    None => client_addr = Some(from),
+                if from.ip().to_canonical() != peer_addr.ip().to_canonical()
+                    || client_addr.is_some_and(|expected| expected != from)
+                {
+                    continue;
                 }
 
                 let (host, port, payload) = match socks5::parse_udp_datagram(&recv_buffer[..n]) {
@@ -281,6 +275,7 @@ async fn handle_socks_udp_associate(
                     }
                 };
 
+                client_addr.get_or_insert(from);
                 let key = format!("{host}:{port}");
                 let sender = if let Some(sender) = targets.get(&key) {
                     sender.clone()

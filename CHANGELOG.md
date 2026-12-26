@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.11.1 - 2026-12-26
+
+### Fixed
+
+- SOCKS5 UDP ASSOCIATE now binds and advertises the interface used by the TCP
+  connection so LAN clients can reach the relay. Only the TCP peer's IP and
+  the source port of its first valid UDP datagram are accepted.
+
 ## 0.11.0 - 2026-10-29
 
 ### Changed
