@@ -51,9 +51,9 @@ sender while running, signal it to stop, and await the task before restarting.
 Linux needs read/write access to `/dev/net/tun` and `CAP_NET_ADMIN`. Windows
 needs Administrator privileges and a matching `wintun.dll` beside the host executable.
 
-`TunConfig::default()` enables HTTP alongside the dual-stack adapter. Set
-`dns_hijack` to intercept port 53 using system DNS detected at startup. Fake-IP
-enables this automatically. The standalone `run_dns_forwarder` also works without
+`TunConfig::default()` enables HTTP, DNS interception and Fake-IP alongside the
+dual-stack adapter. Port 53 interception uses system DNS detected at startup.
+The standalone `run_dns_forwarder` also works without
 the TUN feature.
 
 ```rust
