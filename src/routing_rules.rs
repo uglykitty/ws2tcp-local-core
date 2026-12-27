@@ -225,7 +225,7 @@ impl RoutingRules {
         }
     }
 
-    #[cfg(feature = "tun")]
+    #[cfg(any(feature = "tun", feature = "apple-tun"))]
     pub(crate) fn is_global(&self) -> bool {
         matches!(
             *self.state.read().expect("routing rules lock poisoned"),

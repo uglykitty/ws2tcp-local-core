@@ -10,8 +10,13 @@ mod session;
 pub mod settings;
 mod socks5;
 mod tls;
-#[cfg(all(feature = "tun", any(target_os = "linux", windows)))]
+#[cfg(any(
+    all(feature = "tun", any(target_os = "linux", windows)),
+    all(feature = "apple-tun", any(target_os = "macos", target_os = "ios"))
+))]
 mod tun;
+#[cfg(all(feature = "apple-tun", any(target_os = "macos", target_os = "ios")))]
+pub use tun::apple::run_packet_flow;
 mod tunnel;
 mod upstream;
 
