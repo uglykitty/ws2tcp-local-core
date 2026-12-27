@@ -1,7 +1,10 @@
+#[cfg(target_vendor = "apple")]
+pub(crate) mod apple;
 mod fake;
 #[cfg(target_os = "linux")]
 mod linux;
 mod resolver;
+#[cfg(not(target_vendor = "apple"))]
 mod system_dns;
 #[cfg(windows)]
 mod windows;
@@ -9,10 +12,9 @@ use resolver::Resolver;
 #[cfg(all(windows, feature = "tun-service"))]
 pub use windows::broker;
 
-use crate::{
-    Http3Mode, ProxyMode, Settings,
-    service::{GatewayForwarder, TunTarget, run_with_ingress},
-};
+use crate::service::{GatewayForwarder, TunTarget};
+#[cfg(not(target_vendor = "apple"))]
+use crate::{Http3Mode, ProxyMode, Settings, service::run_with_ingress};
 use anyhow::{Context, Result, bail, ensure};
 use futures_util::{SinkExt, StreamExt};
 use netstack_smoltcp::StackBuilder;
@@ -65,6 +67,7 @@ impl Default for TunConfig {
     }
 }
 
+#[cfg(not(target_vendor = "apple"))]
 /// Run TUN and optional HTTP/SOCKS listeners with a shared gateway and shutdown.
 /// Requires CAP_NET_ADMIN on Linux or Administrator and wintun.dll on Windows.
 /// Dropping the future releases the adapter and its routes.
@@ -87,6 +90,7 @@ pub async fn run_proxy_with_tun(
     .await
 }
 
+#[cfg(not(target_vendor = "apple"))]
 impl TunConfig {
     fn resolver(self) -> Result<Option<Resolver>> {
         let Self {
@@ -122,6 +126,7 @@ impl TunConfig {
     }
 }
 
+#[cfg(not(target_vendor = "apple"))]
 async fn run(
     config: TunConfig,
     resolver: Option<Resolver>,
@@ -350,6 +355,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(target_vendor = "apple"))]
     #[tokio::test]
     async fn spawnable_service_rejects_invalid_config_before_network_setup() -> Result<()> {
         let settings = Settings::resolve(crate::SettingsOverrides::default())?;
@@ -376,6 +382,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(not(target_vendor = "apple"))]
     #[test]
     fn config_checks_dns_without_opening_an_adapter() {
         let mut config = TunConfig::default();

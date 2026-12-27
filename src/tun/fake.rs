@@ -16,7 +16,7 @@ use hickory_proto::{
 };
 
 pub(super) const BASE: u32 = 0xc6120000;
-#[cfg(windows)]
+#[cfg(any(windows, target_vendor = "apple"))]
 pub(super) const DNS_PEER: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 2);
 const SIZE: u32 = 1 << 17;
 const TTL: u32 = 60;
@@ -77,7 +77,7 @@ impl Pool {
         for _ in 1..SIZE - 1 {
             let ip = Ipv4Addr::from(BASE + self.next);
             self.next = self.next % (SIZE - 2) + 1;
-            #[cfg(windows)]
+            #[cfg(any(windows, target_vendor = "apple"))]
             if ip == DNS_PEER {
                 continue;
             }
@@ -210,9 +210,9 @@ mod tests {
         pool.next = 1;
         let now = Instant::now();
         let ip = pool.allocate("first.test", now).unwrap();
-        #[cfg(windows)]
+        #[cfg(any(windows, target_vendor = "apple"))]
         assert_eq!(ip, Ipv4Addr::from(BASE + 3));
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_vendor = "apple")))]
         assert_eq!(ip, Ipv4Addr::from(BASE + 2));
         let active = pool.lookup(ip.into()).unwrap();
         pool.next = 2;

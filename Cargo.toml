@@ -22,6 +22,7 @@ name = "ws2tcp_local_core"
 path = "src/lib.rs"
 
 [features]
+apple-tun = ["dep:netstack-smoltcp", "dep:hickory-proto", "dep:rand", "futures-util/sink"]
 tun-service = ["tun", "dep:windows-service", "windows-sys/Win32_System_Pipes", "windows-sys/Win32_Storage_FileSystem"]
 tun = [
     "dep:libc", "dep:rtnetlink", "dep:wintun", "dep:windows-sys",
@@ -49,7 +50,7 @@ tracing = "0.1"
 url = "2.5"
 webpki-roots = "1"
 
-[target.'cfg(any(target_os = "linux", windows))'.dependencies]
+[target.'cfg(any(target_os = "linux", windows, target_os = "macos", target_os = "ios"))'.dependencies]
 netstack-smoltcp = { version = "0.2.5", optional = true }
 hickory-proto = { version = "0.24.4", default-features = false, optional = true }
 rand = { version = "0.9", optional = true }
