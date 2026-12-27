@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.12.0 - 2026-12-27
+
+- Add dual-stack TUN with rule-aware DNS, live mode switching and an optional Apple packet flow interface.
+- Limit Linux and Windows auto capture to Fake-IP pools so real addresses follow system routes.
+
 ## 0.11.1 - 2026-12-26
 
 ### Fixed
