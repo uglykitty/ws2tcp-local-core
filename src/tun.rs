@@ -56,8 +56,8 @@ impl Default for TunConfig {
         Self {
             address: Ipv4Addr::new(198, 18, 0, 1),
             address6: DEFAULT_V6,
-            dns_hijack: false,
-            fake_ip: false,
+            dns_hijack: true,
+            fake_ip: true,
             enable_http: true,
             #[cfg(all(windows, feature = "tun-service"))]
             use_service: false,
@@ -379,6 +379,9 @@ mod tests {
     #[test]
     fn config_checks_dns_without_opening_an_adapter() {
         let mut config = TunConfig::default();
+        assert!(config.dns_hijack && config.fake_ip);
+        config.dns_hijack = false;
+        config.fake_ip = false;
         assert!(config.resolver().unwrap().is_none());
         assert!(
             Resolver::new(
