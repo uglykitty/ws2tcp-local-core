@@ -173,7 +173,12 @@ async fn run(
         gateway.0.upstream_proxy.is_some(),
     )?;
     #[cfg(target_os = "linux")]
-    let dev = linux::open(address, address6, fake_ip)?;
+    let dev = linux::open(
+        address,
+        address6,
+        fake_ip,
+        gateway.0.routing_rules.is_global(),
+    )?;
     tracing::info!(%address, %address6, "dual-stack TUN ready");
     #[cfg(windows)]
     tokio::select! {
@@ -181,7 +186,10 @@ async fn run(
         result = serve(&dev, gateway.clone(), resolver, dev.outbound) => result,
     }
     #[cfg(target_os = "linux")]
-    serve(&dev, gateway, resolver).await
+    tokio::select! {
+        result = dev.maintain(&gateway), if fake_ip => result,
+        result = serve(&dev, gateway.clone(), resolver) => result,
+    }
 }
 
 fn proxy_real_ip(gateway: &GatewayForwarder, dst: SocketAddr, fake_ip: bool) -> bool {

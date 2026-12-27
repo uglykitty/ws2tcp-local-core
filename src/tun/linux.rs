@@ -39,7 +39,12 @@ fn netlink<T: Send>(work: impl AsyncFnOnce(Handle) -> Result<T> + Send) -> Resul
     })
 }
 
-pub(super) fn open(address: Ipv4Addr, address6: Ipv6Addr, fake_ip: bool) -> Result<Device> {
+pub(super) fn open(
+    address: Ipv4Addr,
+    address6: Ipv6Addr,
+    fake_ip: bool,
+    global: bool,
+) -> Result<Device> {
     let tun = OpenOptions::new()
         .custom_flags(libc::O_NONBLOCK)
         .read(true)
@@ -61,7 +66,7 @@ pub(super) fn open(address: Ipv4Addr, address6: Ipv6Addr, fake_ip: bool) -> Resu
         .collect();
     let device = AsyncFd::new(tun)?;
     let mut policy = Policy(Vec::new());
-    netlink(async |handle| {
+    let index = netlink(async |handle| {
         for family in [AddressFamily::Inet, AddressFamily::Inet6] {
             check_routes(&handle, family, fake_ip).await?;
         }
@@ -106,24 +111,95 @@ pub(super) fn open(address: Ipv4Addr, address6: Ipv6Addr, fake_ip: bool) -> Resu
         // SAFETY: geteuid takes no arguments and does not modify process state.
         let uid = unsafe { libc::geteuid() };
         for ip in [IpAddr::V4(address), IpAddr::V6(address6)] {
+            if fake_ip {
+                handle
+                    .route()
+                    .add(route(index, ip, true)?)
+                    .execute()
+                    .await?;
+            }
+            if global || !fake_ip {
+                handle
+                    .route()
+                    .add(route(index, ip, false)?)
+                    .execute()
+                    .await?;
+            }
             policy
-                .install(&handle, index, ip, uid)
+                .install(&handle, ip, uid)
                 .await
                 .with_context(|| format!("install TUN policy for {ip}"))?;
         }
         tracing::info!(uid, "TUN bypasses sockets owned by this UID");
-        Ok(())
+        Ok(index)
     })
     .context("configure Linux TUN via rtnetlink")?;
     Ok(Device {
+        index,
+        addresses: [address.into(), address6.into()],
+        global,
         _policy: policy,
         device,
     })
 }
 
 pub(super) struct Device {
+    index: u32,
+    addresses: [IpAddr; 2],
+    global: bool,
     _policy: Policy,
     device: AsyncFd<File>,
+}
+
+fn route(index: u32, ip: IpAddr, pool: bool) -> Result<RouteMessage> {
+    let mut route = RouteMessageBuilder::<IpAddr>::new()
+        .pref_source(ip)?
+        .output_interface(index)
+        .table_id(TABLE)
+        .scope(RouteScope::Link);
+    if pool {
+        route = match ip {
+            IpAddr::V4(_) => {
+                route.destination_prefix(Ipv4Addr::from(super::fake::BASE).into(), 15)?
+            }
+            IpAddr::V6(_) => {
+                route.destination_prefix(Ipv6Addr::from(super::fake::BASE6).into(), 111)?
+            }
+        };
+    }
+    Ok(route.build())
+}
+
+impl Device {
+    // Keep pool routes live. A table miss falls through to normal system routing.
+    fn set_defaults(&self, enable: bool) -> Result<()> {
+        netlink(async |handle| {
+            for ip in self.addresses {
+                let default = route(self.index, ip, false)?;
+                if enable {
+                    handle.route().add(default).execute().await?;
+                } else {
+                    handle.route().del(default).execute().await?;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    pub(super) async fn maintain(&self, gateway: &crate::service::GatewayForwarder) -> Result<()> {
+        let rules = &gateway.0.routing_rules;
+        let mut changes = rules.mode_changes.subscribe();
+        let mut global = self.global;
+        loop {
+            let next = rules.is_global();
+            if global != next {
+                self.set_defaults(next)
+                    .context("update Linux TUN default routes")?;
+                global = next;
+            }
+            changes.changed().await?;
+        }
+    }
 }
 
 impl super::PacketDevice for Device {
@@ -216,7 +292,7 @@ fn matches_rule(actual: &RuleMessage, expected: &RuleMessage) -> bool {
 struct Policy(Vec<RuleMessage>);
 
 impl Policy {
-    async fn install(&mut self, handle: &Handle, index: u32, ip: IpAddr, uid: u32) -> Result<()> {
+    async fn install(&mut self, handle: &Handle, ip: IpAddr, uid: u32) -> Result<()> {
         let version = if ip.is_ipv4() {
             IpVersion::V4
         } else {
@@ -240,13 +316,6 @@ impl Policy {
                 stale[i] = true;
             }
         }
-        let route = RouteMessageBuilder::<IpAddr>::new()
-            .pref_source(ip)?
-            .output_interface(index)
-            .table_id(TABLE)
-            .scope(RouteScope::Link)
-            .build();
-        handle.route().add(route).execute().await?;
         for (rule, exists) in expected.into_iter().zip(stale) {
             if !exists {
                 let mut add = handle.rule().add();
@@ -282,8 +351,49 @@ mod tests {
     use super::*;
     #[tokio::test]
     #[ignore = "run inside a fresh network namespace with CAP_NET_ADMIN"]
+    async fn auto_global_routes() -> Result<()> {
+        let (connection, handle, _) = rtnetlink::new_connection()?;
+        tokio::spawn(connection);
+        let prefixes = async || -> Result<Vec<u8>> {
+            let mut query = RouteMessage::default();
+            query.header.address_family = AddressFamily::Unspec;
+            let mut dump = handle.route().get(query).execute();
+            let mut bits = Vec::new();
+            while let Some(r) = dump.try_next().await? {
+                if r.attributes.contains(&RouteAttribute::Table(TABLE)) {
+                    bits.push(r.header.destination_prefix_length);
+                }
+            }
+            bits.sort();
+            Ok(bits)
+        };
+        let dev = open(
+            Ipv4Addr::new(198, 18, 0, 1),
+            super::super::DEFAULT_V6,
+            true,
+            false,
+        )?;
+        assert_eq!(prefixes().await?, [15, 111]);
+        dev.set_defaults(true)?;
+        assert_eq!(prefixes().await?, [0, 0, 15, 111]);
+        dev.set_defaults(false)?;
+        assert_eq!(prefixes().await?, [15, 111]);
+        drop(dev);
+        assert!(prefixes().await?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "run inside a fresh network namespace with CAP_NET_ADMIN"]
     async fn tun_lifecycle() -> Result<()> {
-        let create = || open(Ipv4Addr::new(198, 18, 0, 1), super::super::DEFAULT_V6, true);
+        let create = || {
+            open(
+                Ipv4Addr::new(198, 18, 0, 1),
+                super::super::DEFAULT_V6,
+                true,
+                false,
+            )
+        };
         let mut dev = create()?;
         dev._policy.0.clear(); // simulate SIGKILL
         drop(dev);
