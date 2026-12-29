@@ -216,6 +216,36 @@ fn target(dst: SocketAddr, name: Option<&str>, proxy_real: impl FnOnce() -> bool
     }
 }
 
+// Keep the same future pinned across reports. Dropping and retrying a pending
+// send could lose a packet. Idle receives are expected to wait indefinitely.
+async fn trace_io<F: Future>(stage: &'static str, seq: u64, operation: F) -> F::Output {
+    if !tracing::enabled!(tracing::Level::TRACE) {
+        return operation.await;
+    }
+    let start = tokio::time::Instant::now();
+    tracing::trace!(stage, seq, "TUN I/O start");
+    tokio::pin!(operation);
+    loop {
+        let result = tokio::time::timeout(std::time::Duration::from_secs(10), &mut operation).await;
+        let elapsed_us = start.elapsed().as_micros() as u64;
+        if let Ok(value) = result {
+            tracing::trace!(stage, seq, elapsed_us, "TUN I/O ready");
+            return value;
+        }
+        tracing::trace!(stage, seq, elapsed_us, "TUN I/O pending");
+    }
+}
+
+type Reply = (Vec<u8>, SocketAddr, SocketAddr);
+
+async fn enqueue_reply(tx: &mpsc::Sender<Reply>, reply: Reply) -> Result<()> {
+    let (src, dst) = (reply.1, reply.2);
+    tracing::trace!(%src, %dst, bytes = reply.0.len(), remaining = tx.capacity(), "UDP enqueue start");
+    tx.send(reply).await?;
+    tracing::trace!(%src, %dst, remaining = tx.capacity(), "UDP enqueue complete");
+    Ok(())
+}
+
 async fn serve(
     dev: &impl PacketDevice,
     gateway: GatewayForwarder,
@@ -233,16 +263,22 @@ async fn serve(
     let (mut sink, mut packets) = stack.split();
     let mut buf = vec![0; 65535];
     let input = async {
+        let mut seq = 0u64;
         loop {
-            let n = dev.receive(&mut buf).await?;
+            let n = trace_io("dev.receive", seq, dev.receive(&mut buf)).await?;
+            tracing::trace!(seq, bytes = n, "TUN input");
             ensure!(n > 0, "TUN closed");
-            sink.send(buf[..n].to_vec()).await?;
+            trace_io("sink.send", seq, sink.send(buf[..n].to_vec())).await?;
+            seq += 1;
         }
     };
     let output = async {
-        while let Some(packet) = packets.next().await {
+        let mut seq = 0u64;
+        while let Some(packet) = trace_io("packets.next", seq, packets.next()).await {
             let packet = packet?;
-            let n = dev.send(&packet).await?;
+            tracing::trace!(seq, bytes = packet.len(), "TUN output");
+            let n = trace_io("dev.send", seq, dev.send(&packet)).await?;
+            seq += 1;
             ensure!(n == packet.len(), "short TUN write");
         }
         bail!("stack output closed")
@@ -252,16 +288,23 @@ async fn serve(
     let (tx, mut rx) = mpsc::channel(256);
     // Keep draining stack output while the UDP writer waits for capacity.
     let udp_output = async {
-        while let Some(reply) = rx.recv().await {
-            replies.send(reply).await?;
+        let mut seq = 0u64;
+        while let Some(reply) = trace_io("rx.recv", seq, rx.recv()).await {
+            trace_io("replies.send", seq, replies.send(reply)).await?;
+            seq += 1;
         }
         bail!("UDP reply channel closed")
     };
     tokio::pin!(udp_output);
     let fake_ip = resolver.as_ref().is_some_and(|r| r.pool.is_some());
     let mut tasks = JoinSet::new();
+    let mut health = tokio::time::interval(std::time::Duration::from_secs(30));
+    health.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
+            _ = health.tick(), if tracing::enabled!(tracing::Level::TRACE) => {
+                tracing::trace!(tasks = tasks.len(), udp_flows = flows.len(), reply_capacity = tx.capacity(), "TUN health");
+            }
             result = &mut runner => { result?; bail!("TCP runner stopped") }
             result = &mut input => return result,
             result = &mut output => return result,
@@ -274,7 +317,8 @@ async fn serve(
                     tracing::warn!(error = %format_args!("{err:#}"), "TUN flow ended");
                 }
             }
-            Some((stream, _, dst)) = tcp.next() => {
+            Some((stream, src, dst)) = tcp.next() => {
+                tracing::trace!(%src, %dst, tasks = tasks.len(), at_limit = tasks.len() >= MAX_FLOWS, "TUN TCP accept");
                 if tasks.len() < MAX_FLOWS {
                     let gateway = gateway.clone();
                     let dns = resolver.clone();
@@ -291,11 +335,13 @@ async fn serve(
                             }
                             gateway.tcp(stream, route).await
                         }.await;
+                        tracing::trace!(%src, %dst, success = result.is_ok(), "TCP task finished");
                         (None, result)
                     });
                 }
             }
             Some((data, src, dst)) = datagrams.next() => {
+                tracing::trace!(%src, %dst, bytes = data.len(), tasks = tasks.len(), "TUN UDP received");
                 if let Some(dns) = &resolver && dst.port() == 53 {
                     if tasks.len() < MAX_FLOWS {
                         let dns = dns.clone();
@@ -304,9 +350,10 @@ async fn serve(
                         tasks.spawn(async move {
                             let result = async {
                                 let reply = dns.answer(&data, false, &rules).await?;
-                                tx.send((reply, dst, src)).await?;
+                                enqueue_reply(&tx, (reply, dst, src)).await?;
                                 Ok(())
                             }.await;
+                            tracing::trace!(%src, %dst, success = result.is_ok(), "DNS task finished");
                             (None, result)
                         });
                     }
@@ -327,20 +374,23 @@ async fn serve(
                             #[cfg(windows)]
                             if let TunTarget::Direct(addr) = route {
                                 return outbound.udp(addr, inbound, |bytes| async {
-                                    tx.send((bytes, dst, src)).await?;
+                                    enqueue_reply(&tx, (bytes, dst, src)).await?;
                                     Ok(())
                                 }).await;
                             }
                             gateway.udp(route, inbound, |bytes| async {
-                                tx.send((bytes, dst, src)).await?;
+                                enqueue_reply(&tx, (bytes, dst, src)).await?;
                                 Ok(())
                             }).await
                         }.await;
+                        tracing::trace!(%src, %dst, success = result.is_ok(), "UDP task finished");
                         (Some(key), result)
                     });
                 }
                 // Congestion in one UDP session must not stall unrelated flows.
-                let _ = flows[&key].try_send(data);
+                if let Err(err) = flows[&key].try_send(data) {
+                    tracing::trace!(%src, %dst, error = %err, "UDP flow dropped datagram");
+                }
             }
             result = &mut udp_output => return result,
         }
