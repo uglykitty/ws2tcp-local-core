@@ -216,24 +216,48 @@ fn target(dst: SocketAddr, name: Option<&str>, proxy_real: impl FnOnce() -> bool
     }
 }
 
-// Keep the same future pinned across reports. Dropping and retrying a pending
-// send could lose a packet. Idle receives are expected to wait indefinitely.
+// Diagnostic timers can mask missed wakeups. Await the operation directly.
 async fn trace_io<F: Future>(stage: &'static str, seq: u64, operation: F) -> F::Output {
     if !tracing::enabled!(tracing::Level::TRACE) {
         return operation.await;
     }
     let start = tokio::time::Instant::now();
     tracing::trace!(stage, seq, "TUN I/O start");
-    tokio::pin!(operation);
-    loop {
-        let result = tokio::time::timeout(std::time::Duration::from_secs(10), &mut operation).await;
-        let elapsed_us = start.elapsed().as_micros() as u64;
-        if let Ok(value) = result {
-            tracing::trace!(stage, seq, elapsed_us, "TUN I/O ready");
-            return value;
-        }
-        tracing::trace!(stage, seq, elapsed_us, "TUN I/O pending");
+    let value = operation.await;
+    let elapsed_us = start.elapsed().as_micros() as u64;
+    tracing::trace!(stage, seq, elapsed_us, "TUN I/O ready");
+    value
+}
+
+// Match the stack's IP protocol field (IPv6 base header only).
+fn input_protocol(packet: &[u8]) -> &'static str {
+    let field = match packet.first().map(|b| b >> 4) {
+        Some(4) => packet.get(9),
+        Some(6) => packet.get(6),
+        _ => None,
+    };
+    match field {
+        Some(6) => "TCP",
+        Some(17) => "UDP",
+        Some(1) => "ICMP",
+        Some(58) => "ICMPv6",
+        Some(_) => "other",
+        None => "unknown",
     }
+}
+
+// Observe None before select! disables the branch for this round. Keep the
+// Some pattern in select! so a closed stream cannot cause a busy loop.
+async fn trace_next<T>(
+    protocol: &'static str,
+    round: u64,
+    next: impl Future<Output = Option<T>>,
+) -> Option<T> {
+    let item = next.await;
+    if item.is_none() {
+        tracing::trace!(protocol, round, "TUN receive returned None");
+    }
+    item
 }
 
 type Reply = (Vec<u8>, SocketAddr, SocketAddr);
@@ -266,7 +290,12 @@ async fn serve(
         let mut seq = 0u64;
         loop {
             let n = trace_io("dev.receive", seq, dev.receive(&mut buf)).await?;
-            tracing::trace!(seq, bytes = n, "TUN input");
+            tracing::trace!(
+                seq,
+                bytes = n,
+                protocol = input_protocol(&buf[..n]),
+                "TUN input"
+            );
             ensure!(n > 0, "TUN closed");
             trace_io("sink.send", seq, sink.send(buf[..n].to_vec())).await?;
             seq += 1;
@@ -298,18 +327,33 @@ async fn serve(
     tokio::pin!(udp_output);
     let fake_ip = resolver.as_ref().is_some_and(|r| r.pool.is_some());
     let mut tasks = JoinSet::new();
-    let mut health = tokio::time::interval(std::time::Duration::from_secs(30));
-    health.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // Sample on normal loop progress without waking the I/O task.
+    let mut last_health = None::<tokio::time::Instant>;
+    let mut round = 0u64;
     loop {
+        // Re-entry counts completed rounds, including branches using continue.
+        if round != 0 {
+            tracing::trace!(completed = round, "TUN select complete");
+        }
+        round = round.wrapping_add(1);
+        if tracing::enabled!(tracing::Level::TRACE)
+            && last_health.is_none_or(|last| last.elapsed().as_secs() >= 30)
+        {
+            last_health = Some(tokio::time::Instant::now());
+            tracing::trace!(
+                tasks = tasks.len(),
+                udp_flows = flows.len(),
+                reply_capacity = tx.capacity(),
+                "TUN health"
+            );
+        }
         tokio::select! {
-            _ = health.tick(), if tracing::enabled!(tracing::Level::TRACE) => {
-                tracing::trace!(tasks = tasks.len(), udp_flows = flows.len(), reply_capacity = tx.capacity(), "TUN health");
-            }
             result = &mut runner => { result?; bail!("TCP runner stopped") }
             result = &mut input => return result,
             result = &mut output => return result,
             Some(result) = tasks.join_next(), if !tasks.is_empty() => {
                 let (flow, result): (Option<Flow>, Result<()>) = result?;
+                tracing::trace!(round, success = result.is_ok(), "TUN task joined");
                 if let Some(key) = flow && flows.get(&key).is_some_and(|sender| sender.is_closed()) {
                     flows.remove(&key);
                 }
@@ -317,8 +361,8 @@ async fn serve(
                     tracing::warn!(error = %format_args!("{err:#}"), "TUN flow ended");
                 }
             }
-            Some((stream, src, dst)) = tcp.next() => {
-                tracing::trace!(%src, %dst, tasks = tasks.len(), at_limit = tasks.len() >= MAX_FLOWS, "TUN TCP accept");
+            Some((stream, src, dst)) = trace_next("TCP", round, tcp.next()) => {
+                tracing::trace!(round, %src, %dst, tasks = tasks.len(), at_limit = tasks.len() >= MAX_FLOWS, "TUN TCP accept");
                 if tasks.len() < MAX_FLOWS {
                     let gateway = gateway.clone();
                     let dns = resolver.clone();
@@ -340,8 +384,8 @@ async fn serve(
                     });
                 }
             }
-            Some((data, src, dst)) = datagrams.next() => {
-                tracing::trace!(%src, %dst, bytes = data.len(), tasks = tasks.len(), "TUN UDP received");
+            Some((data, src, dst)) = trace_next("UDP", round, datagrams.next()) => {
+                tracing::trace!(round, %src, %dst, bytes = data.len(), tasks = tasks.len(), "TUN UDP received");
                 if let Some(dns) = &resolver && dst.port() == 53 {
                     if tasks.len() < MAX_FLOWS {
                         let dns = dns.clone();
