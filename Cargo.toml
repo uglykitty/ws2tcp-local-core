@@ -51,7 +51,7 @@ url = "2.5"
 webpki-roots = "1"
 
 [target.'cfg(any(target_os = "linux", windows, target_os = "macos", target_os = "ios"))'.dependencies]
-netstack-smoltcp = { version = "0.2.5", optional = true }
+netstack-smoltcp = { package = "ws2tcp-netstack", version = "0.2.6", optional = true }
 hickory-proto = { version = "0.24.4", default-features = false, optional = true }
 rand = { version = "0.9", optional = true }
 
