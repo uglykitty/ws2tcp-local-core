@@ -246,18 +246,20 @@ fn input_protocol(packet: &[u8]) -> &'static str {
     }
 }
 
-// Observe None before select! disables the branch for this round. Keep the
-// Some pattern in select! so a closed stream cannot cause a busy loop.
-async fn trace_next<T>(
+// Both streams are required. Propagate EOF instead of disabling a select!
+// branch or polling a closed stream again.
+async fn next_required<T>(
     protocol: &'static str,
     round: u64,
     next: impl Future<Output = Option<T>>,
-) -> Option<T> {
-    let item = next.await;
-    if item.is_none() {
-        tracing::trace!(protocol, round, "TUN receive returned None");
+) -> Result<T> {
+    match next.await {
+        Some(item) => Ok(item),
+        None => {
+            tracing::trace!(protocol, round, "TUN receive returned None");
+            bail!("TUN {protocol} receive stream closed at round {round}")
+        }
     }
-    item
 }
 
 type Reply = (Vec<u8>, SocketAddr, SocketAddr);
@@ -361,7 +363,8 @@ async fn serve(
                     tracing::warn!(error = %format_args!("{err:#}"), "TUN flow ended");
                 }
             }
-            Some((stream, src, dst)) = trace_next("TCP", round, tcp.next()) => {
+            received = next_required("TCP", round, tcp.next()) => {
+                let (stream, src, dst) = received?;
                 tracing::trace!(round, %src, %dst, tasks = tasks.len(), at_limit = tasks.len() >= MAX_FLOWS, "TUN TCP accept");
                 if tasks.len() < MAX_FLOWS {
                     let gateway = gateway.clone();
@@ -384,7 +387,8 @@ async fn serve(
                     });
                 }
             }
-            Some((data, src, dst)) = trace_next("UDP", round, datagrams.next()) => {
+            received = next_required("UDP", round, datagrams.next()) => {
+                let (data, src, dst) = received?;
                 tracing::trace!(round, %src, %dst, bytes = data.len(), tasks = tasks.len(), "TUN UDP received");
                 if let Some(dns) = &resolver && dst.port() == 53 {
                     if tasks.len() < MAX_FLOWS {
@@ -444,6 +448,36 @@ async fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn tcp_listener_closure_is_an_error() -> Result<()> {
+        let (_stack, runner, _, tcp) = StackBuilder::default().enable_tcp(true).build()?;
+        let mut tcp = tcp.unwrap();
+        drop(runner);
+        let result = next_required("TCP", 7, tcp.next()).await;
+        assert_eq!(
+            result.err().unwrap().to_string(),
+            "TUN TCP receive stream closed at round 7"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn udp_closure_is_reported_after_buffered_datagrams() -> Result<()> {
+        let (mut stack, _, udp, _) = StackBuilder::default().enable_udp(true).build()?;
+        let (mut datagrams, _) = udp.unwrap().split();
+        let frame = vec![
+            0x45, 0, 0, 29, 0, 0, 0, 0, 64, 17, 0, 0, 192, 0, 2, 1, 192, 0, 2, 2, 0x12, 0x34, 0,
+            53, 0, 9, 0, 0, 42,
+        ];
+        stack.send(frame).await?;
+        drop(stack);
+        let (data, _, _) = next_required("UDP", 8, datagrams.next()).await?;
+        assert_eq!(data, [42]);
+        let err = next_required("UDP", 9, datagrams.next()).await.unwrap_err();
+        assert_eq!(err.to_string(), "TUN UDP receive stream closed at round 9");
+        Ok(())
+    }
 
     #[test]
     fn leases_keep_the_dns_decision_and_real_addresses_follow_mode() {
