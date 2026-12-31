@@ -78,7 +78,10 @@ pub async fn run_proxy_with_tun(
     mode_updates: mpsc::UnboundedReceiver<ProxyMode>,
     http3_updates: mpsc::UnboundedReceiver<Http3Mode>,
 ) -> Result<()> {
-    let resolver = config.resolver()?;
+    let mut resolver = config.resolver()?;
+    if let Some(dns) = &mut resolver {
+        dns.family = settings.dns_family;
+    }
     run_with_ingress(
         settings,
         shutdown,

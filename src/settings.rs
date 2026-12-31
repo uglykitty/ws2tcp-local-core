@@ -29,6 +29,16 @@ pub enum ProxyMode {
     Global,
 }
 
+/// Address record types answered by intercepted TUN DNS queries.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DnsFamily {
+    #[default]
+    Dual,
+    Ipv4,
+    Ipv6,
+}
+
 /// How the client authenticates to the gateway. Exactly one is used at a time.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -61,6 +71,7 @@ pub struct Settings {
     /// Never empty; [`resolve_gfwlist_urls`] fills in [`DEFAULT_GFWLIST_URLS`]. A configured list
     /// replaces the default one: the default sources are not tried after it.
     pub gfwlist_urls: Vec<String>,
+    pub dns_family: DnsFamily,
     pub proxy_mode: ProxyMode,
     pub insecure: bool,
     /// How gateway tunnels use HTTP/3 (WebSocket over QUIC, RFC 9220). `Preferred` falls back to
@@ -114,6 +125,7 @@ struct FileSettings {
     custom_domain_rules: Option<PathBuf>,
     rule_refresh_interval_secs: Option<u64>,
     gfwlist_urls: Option<Vec<String>>,
+    dns_family: Option<DnsFamily>,
     proxy_mode: Option<ProxyMode>,
     insecure: Option<bool>,
     http3: Option<Http3Mode>,
@@ -137,6 +149,7 @@ pub struct SettingsOverrides {
     /// Overrides `gfwlist_urls` from the file. An empty list (or one of only blank entries) means
     /// the default list, and overrides one from the file.
     pub gfwlist_urls: Option<Vec<String>>,
+    pub dns_family: Option<DnsFamily>,
     pub proxy_mode: Option<ProxyMode>,
     pub insecure: bool,
     /// Overrides `http3` from the file, whatever it says.
@@ -208,6 +221,10 @@ impl Settings {
             gfwlist_urls: resolve_gfwlist_urls(
                 overrides.gfwlist_urls.or(file_settings.gfwlist_urls),
             )?,
+            dns_family: overrides
+                .dns_family
+                .or(file_settings.dns_family)
+                .unwrap_or_default(),
             proxy_mode: overrides
                 .proxy_mode
                 .or(file_settings.proxy_mode)
@@ -292,6 +309,7 @@ mod tests {
             custom_domain_rules: None,
             rule_refresh_interval_secs: None,
             gfwlist_urls: None,
+            dns_family: None,
             proxy_mode: None,
             insecure: false,
             http3: None,
@@ -311,6 +329,7 @@ mod tests {
             custom_domain_rules: None,
             rule_refresh_interval: Duration::from_secs(DEFAULT_RULE_REFRESH_INTERVAL_SECS),
             gfwlist_urls: resolve_gfwlist_urls(None).unwrap(),
+            dns_family: DnsFamily::Dual,
             proxy_mode: ProxyMode::Global,
             insecure: false,
             http3: Http3Mode::Off,
@@ -363,6 +382,7 @@ mod tests {
             custom_domain_rules: Some("cli-domains.txt".into()),
             rule_refresh_interval_secs: Some(30),
             gfwlist_urls: None,
+            dns_family: None,
             proxy_mode: Some(ProxyMode::Global),
             insecure: true,
             http3: None,
@@ -419,6 +439,7 @@ insecure = true
             custom_domain_rules: Some("cli-domains.txt".into()),
             rule_refresh_interval_secs: Some(30),
             gfwlist_urls: None,
+            dns_family: None,
             proxy_mode: Some(ProxyMode::Global),
             insecure: false,
             http3: None,
@@ -496,6 +517,7 @@ http3 = true
             custom_domain_rules: None,
             rule_refresh_interval_secs: None,
             gfwlist_urls: None,
+            dns_family: None,
             proxy_mode: None,
             insecure: false,
             http3: None,
@@ -520,6 +542,7 @@ http3 = true
             custom_domain_rules: None,
             rule_refresh_interval_secs: None,
             gfwlist_urls: None,
+            dns_family: None,
             proxy_mode: None,
             insecure: false,
             http3: None,
@@ -544,6 +567,7 @@ http3 = true
             custom_domain_rules: None,
             rule_refresh_interval_secs: None,
             gfwlist_urls: None,
+            dns_family: None,
             proxy_mode: None,
             insecure: false,
             http3: None,
@@ -568,6 +592,7 @@ http3 = true
             custom_domain_rules: None,
             rule_refresh_interval_secs: None,
             gfwlist_urls: None,
+            dns_family: None,
             proxy_mode: None,
             insecure: false,
             http3: None,
@@ -596,6 +621,7 @@ http3 = true
                 custom_domain_rules: None,
                 rule_refresh_interval_secs: Some(0),
                 gfwlist_urls: None,
+                dns_family: None,
                 proxy_mode: None,
                 insecure: false,
                 http3: None,

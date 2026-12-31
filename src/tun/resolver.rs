@@ -1,8 +1,12 @@
 use super::fake::{self, Pool};
+use crate::DnsFamily;
 use crate::dns::{self, WAIT};
 use crate::routing_rules::RoutingRules;
 use anyhow::{Context, Result, ensure};
-use hickory_proto::{op::Message, rr::RData};
+use hickory_proto::{
+    op::{Message, MessageType, OpCode},
+    rr::{DNSClass, RData, RecordType},
+};
 use std::{
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{Arc, Mutex},
@@ -15,6 +19,7 @@ use tokio::{
 
 #[derive(Clone)]
 pub(super) struct Resolver {
+    pub(super) family: DnsFamily,
     pub(super) upstream: SocketAddr,
     pub(super) pool: Option<Arc<Mutex<Pool>>>,
 }
@@ -37,6 +42,7 @@ impl Resolver {
             "invalid TUN DNS upstream"
         );
         Ok(Self {
+            family: DnsFamily::Dual,
             upstream,
             pool: fake_ip.then(|| Arc::new(Mutex::new(Pool::new(address, address6)))),
         })
@@ -61,6 +67,10 @@ impl Resolver {
         let mut source = "upstream";
         let result = async {
             ensure!(dns::query(request), "invalid DNS query");
+            if let Some(reply) = filtered_answer(self.family, request)? {
+                source = "dns-family";
+                return Ok(reply);
+            }
             if let Some(pool) = &self.pool
                 && let Some(reply) = pool
                     .lock()
@@ -116,6 +126,35 @@ impl Resolver {
 }
 
 // Keep arbitrary TXT data and raw packets out of the GUI log.
+// Return NODATA before allocating a lease or forwarding a blocked question.
+// Preserve the original question so clients can still ask for the other family.
+fn filtered_answer(family: DnsFamily, wire: &[u8]) -> Result<Option<Vec<u8>>> {
+    let blocked = match family {
+        DnsFamily::Dual => return Ok(None),
+        DnsFamily::Ipv4 => RecordType::AAAA,
+        DnsFamily::Ipv6 => RecordType::A,
+    };
+    let query = Message::from_vec(wire)?;
+    ensure!(
+        query.message_type() == MessageType::Query
+            && query.op_code() == OpCode::Query
+            && query.queries().len() == 1,
+        "expected one DNS question"
+    );
+    let q = &query.queries()[0];
+    if q.query_class() != DNSClass::IN || q.query_type() != blocked {
+        return Ok(None);
+    }
+    let mut reply = Message::new();
+    reply
+        .set_id(query.id())
+        .set_message_type(MessageType::Response)
+        .set_recursion_desired(query.recursion_desired())
+        .set_recursion_available(true)
+        .add_query(q.clone());
+    Ok(Some(reply.to_vec()?))
+}
+
 fn response_summary(wire: &[u8]) -> String {
     let Ok(reply) = Message::from_vec(wire) else {
         return "unparseable response".into();
@@ -157,6 +196,45 @@ mod tests {
             rdata::{A, AAAA, TXT},
         },
     };
+
+    #[test]
+    fn family_filter_returns_nodata_only_for_disabled_questions() {
+        for family in [DnsFamily::Dual, DnsFamily::Ipv4, DnsFamily::Ipv6] {
+            for kind in [
+                RecordType::A,
+                RecordType::AAAA,
+                RecordType::TXT,
+                RecordType::PTR,
+            ] {
+                let mut request = Message::new();
+                request
+                    .set_id(123)
+                    .set_recursion_desired(true)
+                    .add_query(Query::query(
+                        Name::from_ascii("example.org.").unwrap(),
+                        kind,
+                    ));
+                let answer = filtered_answer(family, &request.to_vec().unwrap()).unwrap();
+                let blocked = matches!(
+                    (family, kind),
+                    (DnsFamily::Ipv4, RecordType::AAAA) | (DnsFamily::Ipv6, RecordType::A)
+                );
+                assert_eq!(answer.is_some(), blocked);
+                if let Some(wire) = answer {
+                    let reply = Message::from_vec(&wire).unwrap();
+                    assert_eq!(reply.id(), 123);
+                    assert_eq!(reply.queries(), request.queries());
+                    assert_eq!(reply.message_type(), MessageType::Response);
+                    assert_eq!(reply.response_code(), ResponseCode::NoError);
+                    assert!(
+                        reply.answers().is_empty()
+                            && reply.recursion_desired()
+                            && reply.recursion_available()
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn logs_addresses_and_status_without_txt_contents() {

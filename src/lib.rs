@@ -30,7 +30,7 @@ pub use service::{
 };
 pub use settings::{
     AuthMode, DEFAULT_BUFFER_SIZE, DEFAULT_GATEWAY, DEFAULT_GFWLIST_URLS, DEFAULT_LISTEN,
-    DEFAULT_RULE_REFRESH_INTERVAL_SECS, ProxyMode, Settings, SettingsOverrides,
+    DEFAULT_RULE_REFRESH_INTERVAL_SECS, DnsFamily, ProxyMode, Settings, SettingsOverrides,
     resolve_gfwlist_urls,
 };
 #[cfg(all(feature = "tun", any(target_os = "linux", windows)))]
