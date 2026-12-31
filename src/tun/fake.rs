@@ -6,6 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::FakeIpFamily;
 use anyhow::{Result, ensure};
 use hickory_proto::{
     op::{Message, MessageType, OpCode, ResponseCode},
@@ -48,6 +49,7 @@ struct Lease {
 }
 
 pub(super) struct Pool {
+    pub(super) family: FakeIpFamily,
     interface: Ipv4Addr,
     interface6: Ipv6Addr,
     pub(super) transport_hosts: Vec<String>,
@@ -59,6 +61,7 @@ pub(super) struct Pool {
 impl Pool {
     pub fn new(interface: Ipv4Addr, interface6: Ipv6Addr) -> Self {
         Self {
+            family: FakeIpFamily::Dual,
             interface,
             interface6,
             transport_hosts: Vec::new(),
@@ -148,6 +151,10 @@ impl Pool {
             .set_recursion_available(true)
             .add_query(q.clone());
         let answer = match q.query_type() {
+            // Only synthetic names get NODATA. Do not allocate or refresh a
+            // lease for an address family the client cannot route.
+            RecordType::A if self.family == FakeIpFamily::Ipv6 => None,
+            RecordType::AAAA if self.family == FakeIpFamily::Ipv4 => None,
             RecordType::A | RecordType::AAAA => match self.allocate(&host, Instant::now()) {
                 Some(ip) if q.query_type() == RecordType::AAAA => {
                     Some(RData::AAAA(AAAA(paired(ip))))
@@ -218,6 +225,41 @@ mod tests {
         assert_eq!(pool.allocate("third.test", later), Some(ip));
         assert!(!pool.by_name.contains_key("first.test"));
         assert_eq!(pool.lookup(ip.into()).as_deref(), Some("third.test"));
+    }
+
+    #[test]
+    fn family_limits_only_synthetic_answers_without_allocating_blocked_leases() {
+        for family in [FakeIpFamily::Dual, FakeIpFamily::Ipv4, FakeIpFamily::Ipv6] {
+            for kind in [RecordType::A, RecordType::AAAA] {
+                let mut pool = Pool::new(Ipv4Addr::from(BASE + 1), super::super::DEFAULT_V6);
+                pool.family = family;
+                let mut query = Message::new();
+                query
+                    .set_id(42)
+                    .set_recursion_desired(true)
+                    .add_query(Query::query(
+                        Name::from_ascii("example.org.").unwrap(),
+                        kind,
+                    ));
+                let wire = query.to_vec().unwrap();
+                assert!(pool.answer(&wire, |_| false).unwrap().is_none());
+                let answer = pool.answer(&wire, |_| true).unwrap().unwrap();
+                let reply = Message::from_vec(&answer).unwrap();
+                assert_eq!(reply.id(), 42);
+                assert_eq!(reply.queries(), query.queries());
+                assert_eq!(reply.response_code(), ResponseCode::NoError);
+                assert!(reply.recursion_desired() && reply.recursion_available());
+                let blocked = matches!(
+                    (family, kind),
+                    (FakeIpFamily::Ipv4, RecordType::AAAA) | (FakeIpFamily::Ipv6, RecordType::A)
+                );
+                assert_eq!(reply.answers().is_empty(), blocked);
+                assert_eq!(pool.leases.is_empty(), blocked);
+                if !blocked {
+                    assert_eq!(reply.answers()[0].record_type(), kind);
+                }
+            }
+        }
     }
 
     #[test]

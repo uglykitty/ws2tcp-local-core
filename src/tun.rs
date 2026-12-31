@@ -78,10 +78,7 @@ pub async fn run_proxy_with_tun(
     mode_updates: mpsc::UnboundedReceiver<ProxyMode>,
     http3_updates: mpsc::UnboundedReceiver<Http3Mode>,
 ) -> Result<()> {
-    let mut resolver = config.resolver()?;
-    if let Some(dns) = &mut resolver {
-        dns.family = settings.dns_family;
-    }
+    let resolver = config.resolver()?;
     run_with_ingress(
         settings,
         shutdown,
@@ -281,6 +278,9 @@ async fn serve(
     resolver: Option<Resolver>,
     #[cfg(windows)] outbound: windows::outbound::Outbound,
 ) -> Result<()> {
+    if let Some(pool) = resolver.as_ref().and_then(|dns| dns.pool.as_ref()) {
+        pool.lock().unwrap().family = gateway.0.fake_ip_family;
+    }
     let (stack, runner, udp, tcp) = StackBuilder::default()
         .mtu(1500)
         .enable_tcp(true)

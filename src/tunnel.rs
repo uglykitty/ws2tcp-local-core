@@ -55,6 +55,11 @@ pub(crate) struct Config {
     pub(crate) gateway: Gateway,
     pub(crate) auth: GatewayAuth,
     pub(crate) buffer_size: usize,
+    #[cfg(any(
+        all(feature = "tun", any(target_os = "linux", windows)),
+        all(feature = "apple-tun", any(target_os = "macos", target_os = "ios"))
+    ))]
+    pub(crate) fake_ip_family: crate::FakeIpFamily,
     pub(crate) routing_rules: RoutingRules,
     pub(crate) insecure: bool,
     pub(crate) http3: http3::Switch,

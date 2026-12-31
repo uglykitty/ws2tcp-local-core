@@ -137,6 +137,11 @@ pub async fn run_with_ingress<F: Future<Output = Result<()>>>(
     let config = Arc::new(Config {
         gateway,
         auth,
+        #[cfg(any(
+            all(feature = "tun", any(target_os = "linux", windows)),
+            all(feature = "apple-tun", any(target_os = "macos", target_os = "ios"))
+        ))]
+        fake_ip_family: settings.fake_ip_family,
         buffer_size: settings.buffer_size,
         routing_rules,
         insecure: settings.insecure,
