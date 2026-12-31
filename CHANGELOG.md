@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.13.0 - 2026-12-31
+
+### Added
+
+- **`FakeIpFamily` (`Settings::fake_ip_family`, `SettingsOverrides::fake_ip_family`, TOML
+  `fake_ip_family` with the legacy alias `dns_family`) selects which address families are
+  synthesized for proxied names:** `dual` (the default), `ipv4` or `ipv6`. For proxied
+  domains, `ipv4` returns an empty NOERROR answer to AAAA queries and `ipv6` does the same
+  for A queries, without allocating a lease for the blocked family. Direct DNS queries
+  always pass through unchanged. Code that builds `Settings` or `SettingsOverrides` by
+  hand has to set the new fields (`FakeIpFamily::Dual` / `None`).
+
+### Fixed
+
+- **A closed TUN TCP or UDP receive stream now fails the TUN service** (`TUN <protocol>
+  receive stream closed at round <n>`) instead of disabling that `select!` branch and
+  silently stalling the TUN loop. Buffered UDP datagrams are still delivered first.
+- **UDP reception stays alive after malformed packets.** The packet stack is now
+  `ws2tcp-netstack` 0.3.0 (renamed from `netstack-smoltcp` 0.2.5).
+
+### Changed
+
+- TUN I/O waits, select rounds, flow activity and UDP queue pressure are logged at TRACE
+  level (only when TRACE is enabled; the operations are awaited directly so the tracing
+  timers cannot mask missed wakeups).
+
 ## 0.12.0 - 2026-12-27
 
 - Add dual-stack TUN with rule-aware DNS, live mode switching and an optional Apple packet flow interface.
