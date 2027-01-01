@@ -116,7 +116,7 @@ impl Device {
     // guard removes split defaults first, then the uplink exceptions.
     fn set_global(&self, global: bool) -> Result<()> {
         let mut full = self.full.lock().unwrap();
-        if !self.fake_ip || global {
+        if global {
             if full.is_none() {
                 let mut routes = routes::Routes::new(false)?;
                 for &ip in &self.bypasses {
@@ -148,7 +148,7 @@ impl Device {
         let mut changes = rules.mode_changes.subscribe();
         let update = async {
             loop {
-                self.set_global(rules.is_global())?;
+                self.set_global(rules.capture_all(self.fake_ip))?;
                 changes.changed().await?;
             }
         };

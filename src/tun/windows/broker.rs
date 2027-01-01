@@ -109,7 +109,7 @@ pub async fn serve_client(mut pipe: NamedPipeServer) -> Result<()> {
         loop {
             let n = read_frame(&mut reader, &mut buf).await?;
             // One-byte mode updates cannot be confused with valid IP packets.
-            if n == 1 && config.fake_ip && buf[0] <= 1 {
+            if n == 1 && buf[0] <= 1 {
                 dev.set_global(buf[0] == 1)?;
                 continue;
             }
@@ -220,7 +220,7 @@ pub(in crate::tun) async fn run(
         hops,
         dns_hijack: config.dns_hijack,
         fake_ip: config.fake_ip,
-        global: rules.is_global(),
+        global: rules.capture_all(config.fake_ip),
     })?;
     write_frame(&mut pipe, &request).await?;
     let mut reply = [0; 4096];
@@ -240,9 +240,8 @@ pub(in crate::tun) async fn run(
     let update = async {
         loop {
             changes.changed().await?;
-            if config.fake_ip {
-                dev.send(&[u8::from(rules.is_global())]).await?;
-            }
+            dev.send(&[u8::from(rules.capture_all(config.fake_ip))])
+                .await?;
         }
     };
     let monitor = async {

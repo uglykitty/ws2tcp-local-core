@@ -155,6 +155,13 @@ async fn run(
                 .push(host.trim_end_matches('.').to_ascii_lowercase());
         }
     }
+    #[cfg(target_os = "linux")]
+    let hops = if gateway.0.routing_rules.is_direct() && gateway.0.upstream_proxy.is_none() {
+        Vec::new()
+    } else {
+        gateway.next_hops().await?
+    };
+    #[cfg(windows)]
     let hops = gateway.next_hops().await?;
     for hop in &hops {
         let ip = hop.ip().to_canonical();
@@ -172,7 +179,7 @@ async fn run(
         address,
         address6,
         fake_ip,
-        gateway.0.routing_rules.is_global(),
+        gateway.0.routing_rules.capture_all(fake_ip),
         &hops,
         resolver.as_ref().map(|r| r.upstream),
         gateway.0.upstream_proxy.is_some(),
@@ -182,7 +189,7 @@ async fn run(
         address,
         address6,
         fake_ip,
-        gateway.0.routing_rules.is_global(),
+        gateway.0.routing_rules.capture_all(fake_ip),
     )?;
     tracing::info!(%address, %address6, "dual-stack TUN ready");
     #[cfg(windows)]
@@ -192,7 +199,7 @@ async fn run(
     }
     #[cfg(target_os = "linux")]
     tokio::select! {
-        result = dev.maintain(&gateway), if fake_ip => result,
+        result = dev.maintain(&gateway) => result,
         result = serve(&dev, gateway.clone(), resolver) => result,
     }
 }

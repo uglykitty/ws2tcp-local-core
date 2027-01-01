@@ -16,7 +16,7 @@ use tokio::{
     },
     net::{TcpStream, UdpSocket},
     sync::mpsc,
-    time::{Duration, timeout},
+    time::{Duration, Instant, timeout},
 };
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::{
@@ -52,6 +52,7 @@ const UDP_DATAGRAM_BUFFER: usize = 65536;
 
 #[derive(Debug, Clone)]
 pub(crate) struct Config {
+    pub(crate) connect_timeout: Duration,
     pub(crate) gateway: Gateway,
     pub(crate) auth: GatewayAuth,
     pub(crate) buffer_size: usize,
@@ -131,15 +132,23 @@ impl GatewayForwarder {
         target: impl Into<TunTarget>,
     ) -> Result<()> {
         let target = target.into();
-        if let TunTarget::Direct(addr) = target {
-            let mut upstream = match &self.0.upstream_proxy {
-                Some(proxy) => proxy.connect(&addr.ip().to_string(), addr.port()).await?,
-                None => TcpStream::connect(addr).await?,
-            };
+        let authority = target.authority()?;
+        // Cached Fake-IP leases can still yield a domain after switching to direct.
+        if matches!(target, TunTarget::Direct(_)) || self.0.routing_rules.is_direct() {
+            let mut upstream = establish(self.0.connect_timeout, &authority, async {
+                Ok(match &self.0.upstream_proxy {
+                    Some(proxy) => {
+                        let (host, port) = split_authority(&authority)?;
+                        proxy.connect(host, port).await?
+                    }
+                    None => TcpStream::connect(&authority).await?,
+                })
+            })
+            .await?;
             copy_bidirectional(&mut client, &mut upstream).await?;
             return Ok(());
         }
-        let url = self.0.gateway.target_url(&target.authority()?);
+        let url = self.0.gateway.target_url(&authority);
         let websocket = connect_gateway(&self.0, &url).await?;
         proxy(client, websocket, Vec::new(), self.0.buffer_size).await
     }
@@ -152,7 +161,7 @@ impl GatewayForwarder {
     ) -> Result<()> {
         let target = target.into();
         let authority = target.authority()?;
-        if matches!(target, TunTarget::Direct(_)) {
+        if matches!(target, TunTarget::Direct(_)) || self.0.routing_rules.is_direct() {
             run_udp_target_direct(&authority, inbound, "tun", respond).await
         } else {
             run_udp_target_gateway(&self.0, &authority, inbound, "tun", respond).await
@@ -210,6 +219,7 @@ pub(crate) async fn handle_client(
         }
     };
     let authority = request.authority().to_owned();
+    tracing::Span::current().record("target", format_args!("tcp:{authority}"));
     let host = host_from_authority(&authority)?;
     let should_proxy = config.routing_rules.should_proxy_host(host);
     let log_kind = request.log_kind();
@@ -228,7 +238,10 @@ pub(crate) async fn handle_client(
             initial_client_bytes,
             log_kind,
             reply,
-            config.upstream_proxy.as_deref(),
+            DirectOptions {
+                proxy: config.upstream_proxy.as_deref(),
+                timeout: config.connect_timeout,
+            },
         )
         .await;
     }
@@ -265,6 +278,7 @@ pub(crate) async fn handle_socks_client(
         }
     };
 
+    tracing::Span::current().record("target", format_args!("tcp:{}", request.authority));
     let host = host_from_authority(&request.authority)?;
     let should_proxy = config.routing_rules.should_proxy_host(host);
 
@@ -276,7 +290,10 @@ pub(crate) async fn handle_socks_client(
             Vec::new(),
             "socks5",
             ReplyStyle::Socks5,
-            config.upstream_proxy.as_deref(),
+            DirectOptions {
+                proxy: config.upstream_proxy.as_deref(),
+                timeout: config.connect_timeout,
+            },
         )
         .await;
     }
@@ -565,6 +582,10 @@ pub(crate) async fn connect_websocket(
 /// When the gateway refuses an access token (it restarted, or the login was revoked), the token is
 /// renewed and the request is tried once more.
 async fn connect_gateway(config: &Config, ws_url: &str) -> Result<GatewayWebSocket> {
+    establish(config.connect_timeout, ws_url, open_gateway(config, ws_url)).await
+}
+
+async fn open_gateway(config: &Config, ws_url: &str) -> Result<GatewayWebSocket> {
     let mut renewed = false;
     loop {
         let authorization = config.auth.authorization().await?;
@@ -605,6 +626,8 @@ async fn handle_gateway(
 ) -> Result<()> {
     let ws_url = config.gateway.target_url(&authority);
 
+    let start = Instant::now();
+    debug!(%peer_addr,  kind = log_kind, "gateway request");
     let websocket = match connect_gateway(&config, &ws_url).await {
         Ok(websocket) => websocket,
         Err(err) => {
@@ -615,15 +638,40 @@ async fn handle_gateway(
 
     info!(
         %peer_addr,
-        target = %format_args!("tcp:{authority}"),
+
         kind = log_kind,
         transport = gateway_transport(&websocket),
-        "proxying request"
+        elapsed_ms = start.elapsed().as_millis() as u64,
+        "gateway connected"
     );
 
     reply.write_success(&mut client).await?;
 
     proxy(client, websocket, initial_client_bytes, config.buffer_size).await
+}
+
+struct DirectOptions<'a> {
+    proxy: Option<&'a UpstreamProxy>,
+    timeout: Duration,
+}
+
+async fn establish<T>(
+    limit: Duration,
+    destination: &str,
+    connect: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    let start = Instant::now();
+    timeout(limit, connect)
+        .await
+        .unwrap_or_else(|_| {
+            Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "connection timed out").into())
+        })
+        .with_context(|| {
+            format!(
+                "failed to connect {destination} elapsed_ms={}",
+                start.elapsed().as_millis()
+            )
+        })
 }
 
 /// Serves a request that no routing rule sends to the gateway: it connects to the target itself,
@@ -636,31 +684,31 @@ async fn handle_direct(
     initial_client_bytes: Vec<u8>,
     log_kind: &'static str,
     reply: ReplyStyle,
-    upstream_proxy: Option<&UpstreamProxy>,
+    options: DirectOptions<'_>,
 ) -> Result<()> {
-    info!(
-        %peer_addr,
-        target = %format_args!("tcp:{authority}"),
-        kind = log_kind,
-        via_upstream_proxy = upstream_proxy.is_some(),
-        "direct request"
-    );
-
-    let connected = match upstream_proxy {
-        Some(upstream_proxy) => match split_authority(&authority) {
-            Ok((host, port)) => upstream_proxy.connect(host, port).await,
-            Err(err) => Err(std::io::Error::other(err)),
-        },
-        None => TcpStream::connect(&authority).await,
-    };
+    let start = Instant::now();
+    debug!(%peer_addr,  kind = log_kind,
+        via_upstream_proxy = options.proxy.is_some(), "direct request");
+    let connected = establish(options.timeout, &format!("target {authority}"), async {
+        Ok(match options.proxy {
+            Some(proxy) => {
+                let (host, port) = split_authority(&authority)?;
+                proxy.connect(host, port).await?
+            }
+            None => TcpStream::connect(&authority).await?,
+        })
+    })
+    .await;
     let mut upstream = match connected {
         Ok(upstream) => upstream,
         Err(err) => {
             reply.write_error(&mut client).await;
-            return Err(err).with_context(|| format!("failed to connect target {authority}"));
+            return Err(err);
         }
     };
 
+    info!(%peer_addr,  kind = log_kind,
+        via_upstream_proxy = options.proxy.is_some(), elapsed_ms = start.elapsed().as_millis() as u64, "direct connected");
     reply.write_success(&mut client).await?;
 
     if !initial_client_bytes.is_empty() {
@@ -670,9 +718,15 @@ async fn handle_direct(
             .context("write buffered client bytes to direct upstream failed")?;
     }
 
-    copy_bidirectional(&mut client, &mut upstream)
+    let (tx, rx_bytes) = copy_bidirectional(&mut client, &mut upstream)
         .await
         .context("direct TCP proxy failed")?;
+    debug!(
+        tx_bytes = tx + initial_client_bytes.len() as u64,
+        rx_bytes,
+        duration_ms = start.elapsed().as_millis() as u64,
+        "direct closed"
+    );
 
     Ok(())
 }
@@ -862,6 +916,9 @@ async fn proxy(
     buffer_size: usize,
 ) -> Result<()> {
     let (mut ws_writer, mut ws_reader) = websocket.split();
+    let start = Instant::now();
+    let mut tx_bytes = initial_client_bytes.len() as u64;
+    let mut rx_bytes = 0u64;
     let (mut client_reader, mut client_writer) = tokio::io::split(client);
     let mut client_buffer = vec![0_u8; buffer_size];
 
@@ -885,14 +942,17 @@ async fn proxy(
                     .send(Message::Binary(client_buffer[..n].to_vec().into()))
                     .await
                     .context("send client bytes to websocket failed")?;
+                tx_bytes += n as u64;
             }
             message = ws_reader.next() => {
                 match message {
                     Some(Ok(Message::Binary(bytes))) => {
                         client_writer.write_all(&bytes).await.context("write websocket binary frame to client failed")?;
+                        rx_bytes += bytes.len() as u64;
                     }
                     Some(Ok(Message::Text(text))) => {
                         client_writer.write_all(text.as_bytes()).await.context("write websocket text frame to client failed")?;
+                        rx_bytes += text.len() as u64;
                     }
                     Some(Ok(Message::Ping(payload))) => {
                         ws_writer.send(Message::Pong(payload)).await.context("send websocket pong failed")?;
@@ -914,6 +974,12 @@ async fn proxy(
         }
     }
 
+    debug!(
+        tx_bytes,
+        rx_bytes,
+        duration_ms = start.elapsed().as_millis() as u64,
+        "gateway closed"
+    );
     Ok(())
 }
 
@@ -975,6 +1041,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stalled_proxy_handshake_times_out_and_replies_502() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy =
+            UpstreamProxy::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let (served, mut client) = client_connection().await;
+        let handler = handle_direct(
+            served,
+            client.local_addr().unwrap(),
+            "target.invalid:443".into(),
+            vec![],
+            "connect",
+            ReplyStyle::HttpConnect,
+            DirectOptions {
+                proxy: Some(&proxy),
+                timeout: Duration::from_millis(50),
+            },
+        );
+        let err = timeout(Duration::from_secs(2), handler)
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("connection timed out"));
+        let mut response = String::new();
+        client.read_to_string(&mut response).await.unwrap();
+        assert!(response.starts_with("HTTP/1.1 502"));
+    }
+
+    #[tokio::test]
     async fn direct_requests_go_through_the_upstream_proxy() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let proxy =
@@ -994,7 +1088,10 @@ mod tests {
                 Vec::new(),
                 "test",
                 ReplyStyle::HttpConnect,
-                Some(&proxy),
+                DirectOptions {
+                    proxy: Some(&proxy),
+                    timeout: Duration::from_secs(10),
+                },
             )
             .await
         });
@@ -1035,7 +1132,10 @@ mod tests {
             Vec::new(),
             "test",
             ReplyStyle::HttpConnect,
-            Some(&proxy),
+            DirectOptions {
+                proxy: Some(&proxy),
+                timeout: Duration::from_secs(10),
+            },
         )
         .await
         .unwrap_err();
@@ -1066,7 +1166,10 @@ mod tests {
                 Vec::new(),
                 "test",
                 ReplyStyle::HttpConnect,
-                None,
+                DirectOptions {
+                    proxy: None,
+                    timeout: Duration::from_secs(10),
+                },
             )
             .await
         });

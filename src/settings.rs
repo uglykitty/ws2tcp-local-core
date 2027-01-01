@@ -27,6 +27,7 @@ pub const DEFAULT_GFWLIST_URLS: &[&str] = &[
 pub enum ProxyMode {
     Auto,
     Global,
+    Direct,
 }
 
 /// Address families synthesized for proxied names. Direct DNS queries pass through.
@@ -66,6 +67,7 @@ pub struct Settings {
     pub buffer_size: usize,
     pub log_level: Option<String>,
     pub custom_domain_rules: Option<PathBuf>,
+    pub connect_timeout: Duration,
     pub rule_refresh_interval: Duration,
     /// Where the gfwlist is downloaded from in auto proxy mode, tried in order until one works.
     /// Never empty; [`resolve_gfwlist_urls`] fills in [`DEFAULT_GFWLIST_URLS`]. A configured list
@@ -123,6 +125,7 @@ struct FileSettings {
     buffer_size: Option<usize>,
     log_level: Option<String>,
     custom_domain_rules: Option<PathBuf>,
+    connect_timeout_secs: Option<u64>,
     rule_refresh_interval_secs: Option<u64>,
     gfwlist_urls: Option<Vec<String>>,
     #[serde(alias = "dns_family")]
@@ -146,6 +149,7 @@ pub struct SettingsOverrides {
     pub buffer_size: Option<usize>,
     pub log_level: Option<String>,
     pub custom_domain_rules: Option<PathBuf>,
+    pub connect_timeout_secs: Option<u64>,
     pub rule_refresh_interval_secs: Option<u64>,
     /// Overrides `gfwlist_urls` from the file. An empty list (or one of only blank entries) means
     /// the default list, and overrides one from the file.
@@ -206,7 +210,15 @@ impl Settings {
             bail!("http3_only is no longer a setting; use http3 = \"only\"");
         }
 
+        let seconds = overrides
+            .connect_timeout_secs
+            .or(file_settings.connect_timeout_secs)
+            .unwrap_or(10);
+        if seconds == 0 {
+            bail!("connect_timeout_secs must be positive");
+        }
         Ok(Self {
+            connect_timeout: Duration::from_secs(seconds),
             listen,
             socks_listen: overrides.socks_listen.or(file_settings.socks_listen),
             gateway,
@@ -308,6 +320,7 @@ mod tests {
             buffer_size: None,
             log_level: None,
             custom_domain_rules: None,
+            connect_timeout_secs: None,
             rule_refresh_interval_secs: None,
             gfwlist_urls: None,
             fake_ip_family: None,
@@ -328,6 +341,7 @@ mod tests {
             buffer_size: DEFAULT_BUFFER_SIZE,
             log_level: None,
             custom_domain_rules: None,
+            connect_timeout: Duration::from_secs(10),
             rule_refresh_interval: Duration::from_secs(DEFAULT_RULE_REFRESH_INTERVAL_SECS),
             gfwlist_urls: resolve_gfwlist_urls(None).unwrap(),
             fake_ip_family: FakeIpFamily::Dual,
@@ -391,6 +405,7 @@ mod tests {
             buffer_size: Some(4096),
             log_level: Some("debug".to_owned()),
             custom_domain_rules: Some("cli-domains.txt".into()),
+            connect_timeout_secs: None,
             rule_refresh_interval_secs: Some(30),
             gfwlist_urls: None,
             fake_ip_family: None,
@@ -448,6 +463,7 @@ insecure = true
             buffer_size: Some(2048),
             log_level: Some("debug".to_owned()),
             custom_domain_rules: Some("cli-domains.txt".into()),
+            connect_timeout_secs: None,
             rule_refresh_interval_secs: Some(30),
             gfwlist_urls: None,
             fake_ip_family: None,
@@ -490,6 +506,7 @@ buffer_size = 8192
 log_level = "info"
 custom_domain_rules = "custom-domains.txt"
 rule_refresh_interval_secs = 45
+connect_timeout_secs = 7
 proxy_mode = "global"
 insecure = true
 http3 = true
@@ -510,9 +527,28 @@ http3 = true
             settings.custom_domain_rules.as_deref(),
             Some(config_path.with_file_name("custom-domains.txt").as_path())
         );
+        assert_eq!(settings.connect_timeout, Duration::from_secs(7));
         assert_eq!(settings.rule_refresh_interval, Duration::from_secs(45));
         assert_eq!(settings.proxy_mode, ProxyMode::Global);
         assert!(settings.insecure);
+    }
+
+    #[test]
+    fn connect_timeout_defaults_to_ten_seconds_and_rejects_zero() {
+        let mut args = overrides_with_config(None);
+        assert_eq!(
+            Settings::resolve(overrides_with_config(None))
+                .unwrap()
+                .connect_timeout,
+            Duration::from_secs(10)
+        );
+        args.connect_timeout_secs = Some(0);
+        assert!(
+            Settings::resolve(args)
+                .unwrap_err()
+                .to_string()
+                .contains("connect_timeout_secs")
+        );
     }
 
     #[test]
@@ -526,6 +562,7 @@ http3 = true
             buffer_size: None,
             log_level: None,
             custom_domain_rules: None,
+            connect_timeout_secs: None,
             rule_refresh_interval_secs: None,
             gfwlist_urls: None,
             fake_ip_family: None,
@@ -551,6 +588,7 @@ http3 = true
             buffer_size: None,
             log_level: None,
             custom_domain_rules: None,
+            connect_timeout_secs: None,
             rule_refresh_interval_secs: None,
             gfwlist_urls: None,
             fake_ip_family: None,
@@ -576,6 +614,7 @@ http3 = true
             buffer_size: None,
             log_level: None,
             custom_domain_rules: None,
+            connect_timeout_secs: None,
             rule_refresh_interval_secs: None,
             gfwlist_urls: None,
             fake_ip_family: None,
@@ -601,6 +640,7 @@ http3 = true
             buffer_size: None,
             log_level: None,
             custom_domain_rules: None,
+            connect_timeout_secs: None,
             rule_refresh_interval_secs: None,
             gfwlist_urls: None,
             fake_ip_family: None,
@@ -630,6 +670,7 @@ http3 = true
                 buffer_size: None,
                 log_level: None,
                 custom_domain_rules: None,
+                connect_timeout_secs: None,
                 rule_refresh_interval_secs: Some(0),
                 gfwlist_urls: None,
                 fake_ip_family: None,

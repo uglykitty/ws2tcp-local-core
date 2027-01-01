@@ -3,7 +3,17 @@ use std::{future::Future, net::SocketAddr, pin::Pin, sync::Arc};
 use anyhow::{Result, anyhow};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
-use tracing::{info, warn};
+use tracing::{Instrument, info, warn};
+
+fn request_span() -> tracing::Span {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+    tracing::warn_span!(
+        "request",
+        request_id = NEXT_ID.fetch_add(1, Ordering::Relaxed),
+        target = tracing::field::Empty
+    )
+}
 
 use crate::{
     auth::remote_basic_auth,
@@ -62,7 +72,7 @@ pub async fn run_with_ingress<F: Future<Output = Result<()>>>(
     enable_http: bool,
     ingress: impl FnOnce(GatewayForwarder) -> F,
 ) -> Result<()> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     // Fail fast, before fetching routing rules or binding any port, when the gateway cannot be
     // used with the credentials (most importantly, when they are wrong). Token mode does that with
@@ -94,6 +104,18 @@ pub async fn run_with_ingress<F: Future<Output = Result<()>>>(
         // against, so nothing is sent at startup.
         (_, None) => GatewayAuth::None,
         // No health check: the token login is the check.
+        (AuthMode::Basic, Some(value)) if settings.proxy_mode == crate::ProxyMode::Direct => {
+            GatewayAuth::Basic(value)
+        }
+        (AuthMode::Token, Some(value)) if settings.proxy_mode == crate::ProxyMode::Direct => {
+            GatewayAuth::deferred_login(
+                &gateway,
+                &value,
+                settings.insecure,
+                upstream_proxy.as_deref(),
+                &settings.headers,
+            )?
+        }
         (AuthMode::Token, Some(basic_auth)) => {
             GatewayAuth::login(
                 &gateway,
@@ -122,7 +144,7 @@ pub async fn run_with_ingress<F: Future<Output = Result<()>>>(
             GatewayAuth::Basic(basic_auth)
         }
     };
-    info!(gateway = %gateway.base(), auth = auth.describe(), "gateway authentication ready");
+    info!(gateway = %gateway.base(), auth = auth.describe(), "gateway authentication configured");
     let headers = settings.headers;
 
     let routing_rules = RoutingRules::load(
@@ -142,6 +164,7 @@ pub async fn run_with_ingress<F: Future<Output = Result<()>>>(
             all(feature = "apple-tun", any(target_os = "macos", target_os = "ios"))
         ))]
         fake_ip_family: settings.fake_ip_family,
+        connect_timeout: settings.connect_timeout,
         buffer_size: settings.buffer_size,
         routing_rules,
         insecure: settings.insecure,
@@ -150,9 +173,11 @@ pub async fn run_with_ingress<F: Future<Output = Result<()>>>(
         headers,
     });
     let dynamic_routing_rules = config.routing_rules.clone();
+    let auth = config.auth.clone();
     tokio::spawn(async move {
         while let Some(mode) = mode_updates.recv().await {
             dynamic_routing_rules.set_mode(mode);
+            auth.set_background_renewal(mode != crate::ProxyMode::Direct);
         }
     });
     let http3_switch = config.http3.clone();
@@ -230,7 +255,7 @@ pub async fn run_with_ingress<F: Future<Output = Result<()>>>(
                     if let Err(err) = handle_client(stream, peer_addr, config).await {
                         warn!(%peer_addr, error = %format_args!("{err:#}"), "connection closed with error");
                     }
-                });
+                }.instrument(request_span()));
             }
             accept_result = accept_optional(&socks_listener), if socks_listener.is_some() => {
                 let (stream, peer_addr) = accept_result
@@ -241,7 +266,7 @@ pub async fn run_with_ingress<F: Future<Output = Result<()>>>(
                     if let Err(err) = handle_socks_client(stream, peer_addr, config).await {
                         warn!(%peer_addr, error = %format_args!("{err:#}"), "SOCKS5 connection closed with error");
                     }
-                });
+                }.instrument(request_span()));
             }
             _ = &mut shutdown => {
                 info!("shutdown requested");
@@ -314,6 +339,22 @@ mod tests {
             ..Default::default()
         })?;
         run_proxy(settings, std::future::pending()).await
+    }
+
+    #[tokio::test]
+    async fn direct_starts_without_contacting_gateway() {
+        for auth_mode in [AuthMode::Token, AuthMode::Basic] {
+            let settings = Settings::resolve(SettingsOverrides {
+                listen: Some("127.0.0.1:0".parse().unwrap()),
+                gateway: Some("ws://127.0.0.1:1".into()),
+                basic_auth: Some("alice:password".into()),
+                auth_mode: Some(auth_mode),
+                proxy_mode: Some(crate::ProxyMode::Direct),
+                ..Default::default()
+            })
+            .unwrap();
+            run_proxy(settings, std::future::ready(())).await.unwrap();
+        }
     }
 
     #[tokio::test]

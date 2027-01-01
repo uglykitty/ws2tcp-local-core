@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.14.0 - 2027-01-01
+
+### Added
+
+- Use `proxy_mode = "direct"` to keep local listeners available without contacting the gateway at startup. New connections bypass the gateway and retain any configured TCP upstream proxy.
+- Set `connect_timeout_secs` to limit connection setup, including proxy and gateway handshakes. The default is 10 seconds. Established connections have no new idle limit.
+- HTTP and SOCKS5 TCP logs include request IDs, destinations and setup times. Debug logs report byte counts on normal closure.
+
+### Changed
+
+- TUN drops full capture routes in direct mode and handles cached Fake-IP destinations directly.
+- Use AWS-LC for rustls and Tokio's I/O-safe registration contract for Linux TUN devices.
+
+### Migration
+
+- Handle `ProxyMode::Direct` in exhaustive matches. Add `connect_timeout` to explicit `Settings` initializers and `connect_timeout_secs` to `SettingsOverrides` initializers. Tokio 1.53.3 or newer is required.
+
 ## 0.13.0 - 2026-12-31
 
 ### Added

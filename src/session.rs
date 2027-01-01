@@ -63,6 +63,36 @@ impl fmt::Debug for GatewayAuth {
 }
 
 impl GatewayAuth {
+    pub(crate) fn set_background_renewal(&self, enabled: bool) {
+        if let Self::Token(session) = self {
+            let mut task = session.renewal.lock().expect("token renewal lock poisoned");
+            if enabled {
+                task.get_or_insert_with(|| {
+                    tokio::spawn(keep_fresh(Arc::downgrade(session))).abort_handle()
+                });
+            } else if let Some(handle) = task.take() {
+                handle.abort();
+            }
+        }
+    }
+
+    // An empty token session logs in on the first authorization request.
+    pub(crate) fn deferred_login(
+        gateway: &Gateway,
+        basic_auth: &str,
+        insecure: bool,
+        upstream_proxy: Option<&UpstreamProxy>,
+        headers: &[(HeaderName, HeaderValue)],
+    ) -> Result<Self> {
+        Ok(Self::Token(Arc::new(TokenSession::new(
+            gateway,
+            basic_auth,
+            insecure,
+            upstream_proxy,
+            headers,
+        )?)))
+    }
+
     /// Logs in for tokens, which is all the checking there is in token mode: no health check is
     /// sent. Rejected credentials fail with [`GatewayCheckError::Unauthorized`], and any other
     /// failure to log in (the gateway is unreachable, is not a ws2tcp-router, or has no token
@@ -85,8 +115,9 @@ impl GatewayAuth {
             Ok(()) => {
                 let session = Arc::new(session);
                 // Only a weak reference, so that the task ends when the session is dropped.
-                tokio::spawn(keep_fresh(Arc::downgrade(&session)));
-                Ok(Self::Token(session))
+                let auth = Self::Token(session);
+                auth.set_background_renewal(true);
+                Ok(auth)
             }
             Err(RequestError::Rejected) => Err(GatewayCheckError::Unauthorized {
                 credentials_configured: true,
@@ -203,6 +234,7 @@ pub(crate) struct TokenSession {
     headers: HeaderMap,
     /// `None` until the first login. Held across a renewal, so concurrent tunnels wait for one
     /// renewal instead of each starting their own (a refresh token can be used only once).
+    renewal: std::sync::Mutex<Option<tokio::task::AbortHandle>>,
     state: Mutex<Option<Tokens>>,
 }
 
@@ -248,6 +280,7 @@ impl TokenSession {
             refresh_url: gateway.auth_url("refresh"),
             basic_auth,
             headers: header_map,
+            renewal: std::sync::Mutex::new(None),
             state: Mutex::new(None),
         })
     }

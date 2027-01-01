@@ -70,10 +70,27 @@ enum RoutingRulesState {
         source: String,
     },
     GlobalProxy,
+    Direct,
     DirectFallback,
 }
 
 impl RoutingRules {
+    #[cfg(all(feature = "tun", any(windows, target_os = "linux")))]
+    pub(crate) fn capture_all(&self, fake_ip: bool) -> bool {
+        match &*self.state.read().expect("routing rules lock poisoned") {
+            RoutingRulesState::Direct => false,
+            RoutingRulesState::GlobalProxy => true,
+            _ => !fake_ip,
+        }
+    }
+
+    pub(crate) fn is_direct(&self) -> bool {
+        matches!(
+            *self.state.read().expect("routing rules lock poisoned"),
+            RoutingRulesState::Direct
+        )
+    }
+
     pub(crate) async fn load(
         proxy_mode: ProxyMode,
         custom_domain_rules: Option<&Path>,
@@ -84,10 +101,14 @@ impl RoutingRules {
         let client = build_http_client(upstream_proxy)?;
         let gfwlist_urls: Arc<[String]> = gfwlist_urls.into();
 
-        if proxy_mode == ProxyMode::Global {
-            info!("using global proxy mode; skipping proxy routing rule download");
+        if proxy_mode != ProxyMode::Auto {
+            info!(?proxy_mode, "skipping proxy routing rule download");
             return Ok(Self::new(
-                RoutingRulesState::GlobalProxy,
+                if proxy_mode == ProxyMode::Direct {
+                    RoutingRulesState::Direct
+                } else {
+                    RoutingRulesState::GlobalProxy
+                },
                 custom_domain_rules.map(Path::to_path_buf),
                 gfwlist_urls,
                 refresh_interval,
@@ -160,10 +181,10 @@ impl RoutingRules {
 
                 match loader.load_state().await {
                     Ok(next_state) => {
+                        let mut guard = state.write().expect("routing rules lock poisoned");
                         if current_generation.load(Ordering::Acquire) != generation {
                             return;
                         }
-                        let mut guard = state.write().expect("routing rules lock poisoned");
                         *guard = next_state;
                     }
                     Err(err) => {
@@ -183,12 +204,16 @@ impl RoutingRules {
     pub(crate) fn set_mode(&self, mode: ProxyMode) {
         let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
         match mode {
-            ProxyMode::Global => {
+            ProxyMode::Global | ProxyMode::Direct => {
                 *self.state.write().expect("routing rules lock poisoned") =
-                    RoutingRulesState::GlobalProxy;
+                    if mode == ProxyMode::Direct {
+                        RoutingRulesState::Direct
+                    } else {
+                        RoutingRulesState::GlobalProxy
+                    };
                 #[cfg(all(any(windows, target_os = "linux"), feature = "tun"))]
                 self.mode_changes.send_replace(());
-                info!("proxy mode dynamically changed to global");
+                info!(?mode, "proxy mode changed");
             }
             ProxyMode::Auto => {
                 let rules = self.clone();
@@ -200,21 +225,24 @@ impl RoutingRules {
                     );
                     match loader.load_state().await {
                         Ok(next_state) => {
+                            let mut guard =
+                                rules.state.write().expect("routing rules lock poisoned");
                             if rules.generation.load(Ordering::Acquire) != generation {
                                 return;
                             }
-                            *rules.state.write().expect("routing rules lock poisoned") = next_state;
+                            *guard = next_state;
                             #[cfg(all(any(windows, target_os = "linux"), feature = "tun"))]
                             rules.mode_changes.send_replace(());
                             info!("proxy mode dynamically changed to auto");
                             rules.spawn_auto_refresh(loader, rules.refresh_interval, generation);
                         }
                         Err(err) => {
+                            let mut guard =
+                                rules.state.write().expect("routing rules lock poisoned");
                             if rules.generation.load(Ordering::Acquire) != generation {
                                 return;
                             }
-                            *rules.state.write().expect("routing rules lock poisoned") =
-                                RoutingRulesState::DirectFallback;
+                            *guard = RoutingRulesState::DirectFallback;
                             #[cfg(all(any(windows, target_os = "linux"), feature = "tun"))]
                             rules.mode_changes.send_replace(());
                             warn!(error = %format_args!("{err:#}"), "failed to switch proxy mode to auto; using direct routing")
@@ -383,7 +411,7 @@ impl RoutingRulesState {
         match self {
             Self::Domains { rules, .. } => rules.matches(host),
             Self::GlobalProxy => true,
-            Self::DirectFallback => false,
+            Self::Direct | Self::DirectFallback => false,
         }
     }
 
@@ -391,6 +419,7 @@ impl RoutingRulesState {
         match self {
             Self::Domains { .. } | Self::DirectFallback => "auto",
             Self::GlobalProxy => "global",
+            Self::Direct => "direct",
         }
     }
 
@@ -411,6 +440,7 @@ impl RoutingRulesState {
                 custom_domain_rules: None,
                 source,
             } => format!("{} domains from {}", rules.len(), source),
+            Self::Direct => "all domains bypass the gateway".to_owned(),
             Self::GlobalProxy => "all domains via proxy; proxy mode is global".to_owned(),
             Self::DirectFallback => {
                 format!(
@@ -1097,6 +1127,11 @@ bad:domain
 
         assert!(rules.should_proxy_host("example.com"));
         assert_eq!(rules.to_string(), "global");
+        rules.set_mode(ProxyMode::Direct);
+        assert_eq!(rules.to_string(), "direct");
+        assert!(!rules.should_proxy_host("example.com"));
+        rules.set_mode(ProxyMode::Global);
+        assert!(rules.should_proxy_host("example.com"));
     }
 
     #[test]

@@ -56,7 +56,10 @@ impl ServerCertVerifier for NoServerCertVerification {
 }
 
 pub(crate) fn insecure_websocket_connector() -> Connector {
-    let config = ClientConfig::builder()
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let config = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("AWS-LC supports rustls default protocol versions")
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(NoServerCertVerification))
         .with_no_client_auth();
@@ -67,7 +70,7 @@ pub(crate) fn insecure_websocket_connector() -> Connector {
 /// The TLS configuration of an HTTP/3 (QUIC) connection to the gateway: the same certificate
 /// verification as the websocket connector, with the `h3` ALPN protocol.
 pub(crate) fn http3_client_config(insecure: bool) -> anyhow::Result<quinn::ClientConfig> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let builder = ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])?;
     let mut config = if insecure {

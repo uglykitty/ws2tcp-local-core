@@ -64,7 +64,9 @@ pub(super) fn open(
         .take_while(|&&c| c != 0)
         .map(|&c| c as u8 as char)
         .collect();
-    let device = AsyncFd::new(tun)?;
+    // SAFETY: AsyncFd owns the File, and we never close or replace its descriptor
+    // while registered. All subsequent reads and writes borrow the same File.
+    let device = unsafe { AsyncFd::register(tun) }.context("register Linux TUN device")?;
     let mut policy = Policy(Vec::new());
     let index = netlink(async |handle| {
         for family in [AddressFamily::Inet, AddressFamily::Inet6] {
@@ -118,7 +120,7 @@ pub(super) fn open(
                     .execute()
                     .await?;
             }
-            if global || !fake_ip {
+            if global {
                 handle
                     .route()
                     .add(route(index, ip, false)?)
@@ -138,6 +140,7 @@ pub(super) fn open(
         index,
         addresses: [address.into(), address6.into()],
         global,
+        fake_ip,
         _policy: policy,
         device,
     })
@@ -148,6 +151,7 @@ pub(super) struct Device {
     addresses: [IpAddr; 2],
     global: bool,
     _policy: Policy,
+    fake_ip: bool,
     device: AsyncFd<File>,
 }
 
@@ -191,7 +195,7 @@ impl Device {
         let mut changes = rules.mode_changes.subscribe();
         let mut global = self.global;
         loop {
-            let next = rules.is_global();
+            let next = rules.capture_all(self.fake_ip);
             if global != next {
                 self.set_defaults(next)
                     .context("update Linux TUN default routes")?;
