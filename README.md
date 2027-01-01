@@ -75,6 +75,17 @@ let _ = stop_tx.send(());
 task.await??;
 ```
 
+## DNS and fallback learning
+
+TUN assigns Fake-IP leases before choosing a route. New TCP and UDP flows follow the current rules.
+Direct flows resolve through the saved DNS server. Localhost and transport hosts bypass synthesis.
+
+With `proxy_mode = "auto"`, set `enabled = true` under `[learning]` in TOML to enable one gateway retry
+on eligible direct TCP setup failures. This may send unresolved names to the gateway. Only returned
+payload counts as success. Clone `settings.learning` before starting the service and call
+`Learning::report` on a blocking thread with `list`, `stats`, `export` or `clear`. Observations are
+saved in `learned-domains.json` beside the config by default. Exported rules require manual review.
+
 ## Gateway authentication
 
 The client authenticates to the gateway with exactly one method at a time, chosen with

@@ -111,11 +111,7 @@ impl Pool {
             .then(|| lease.name.clone())
     }
 
-    pub fn answer(
-        &mut self,
-        data: &[u8],
-        should_proxy: impl FnOnce(&str) -> bool,
-    ) -> Result<Option<Vec<u8>>> {
+    pub fn answer(&mut self, data: &[u8]) -> Result<Option<Vec<u8>>> {
         let request = Message::from_vec(data)?;
         ensure!(
             request.message_type() == MessageType::Query
@@ -129,20 +125,13 @@ impl Pool {
         if q.query_class() != DNSClass::IN
             || self.transport_hosts.contains(&host)
             || name.is_localhost()
-            || !host.contains('.')
-            || host.ends_with(".local")
-            || host.ends_with(".lan")
-            || host.ends_with(".home.arpa")
             || !host
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b))
         {
             return Ok(None);
         }
-        // Reverse lookups use the existing lease, not the current domain rules.
-        if q.query_type() != RecordType::PTR && !should_proxy(&host) {
-            return Ok(None);
-        }
+        // The lease identifies the name only. New flows evaluate the current policy.
         let mut reply = Message::new();
         reply
             .set_message_type(MessageType::Response)
@@ -202,7 +191,7 @@ mod tests {
         query
             .set_id(921)
             .add_query(Query::query(Name::from_ascii(name).unwrap(), kind));
-        let wire = pool.answer(&query.to_vec().unwrap(), |_| true).unwrap()?;
+        let wire = pool.answer(&query.to_vec().unwrap()).unwrap()?;
         let reply = Message::from_vec(&wire).unwrap();
         assert_eq!(reply.id(), 921);
         assert_eq!(reply.queries(), query.queries());
@@ -242,8 +231,8 @@ mod tests {
                         kind,
                     ));
                 let wire = query.to_vec().unwrap();
-                assert!(pool.answer(&wire, |_| false).unwrap().is_none());
-                let answer = pool.answer(&wire, |_| true).unwrap().unwrap();
+
+                let answer = pool.answer(&wire).unwrap().unwrap();
                 let reply = Message::from_vec(&answer).unwrap();
                 assert_eq!(reply.id(), 42);
                 assert_eq!(reply.queries(), query.queries());
@@ -263,25 +252,21 @@ mod tests {
     }
 
     #[test]
-    fn auto_only_synthesizes_matching_names() {
+    fn leases_are_independent_of_proxy_rules() {
         let mut pool = Pool::new(Ipv4Addr::from(BASE + 1), super::super::DEFAULT_V6);
-        for kind in [
-            RecordType::A,
-            RecordType::AAAA,
-            RecordType::HTTPS,
-            RecordType::SVCB,
+        for name in [
+            "direct.test.",
+            "proxy.test.",
+            "printer.local.",
+            "nas.lan.",
+            "printer.",
         ] {
-            for (name, proxy) in [("WWW.Baidu.com.", false), ("Proxy.Test.", true)] {
-                let mut query = Message::new();
-                query.add_query(Query::query(Name::from_ascii(name).unwrap(), kind));
-                let answer = pool
-                    .answer(&query.to_vec().unwrap(), |host| host == "proxy.test")
-                    .unwrap();
-                assert_eq!(answer.is_some(), proxy);
+            for kind in [RecordType::A, RecordType::AAAA] {
+                let reply = ask(&mut pool, name, kind).unwrap();
+                assert_eq!(reply.answers().len(), 1);
             }
         }
-        assert_eq!(pool.leases.len(), 1);
-        assert!(!pool.by_name.contains_key("www.baidu.com"));
+        assert_eq!(pool.leases.len(), 5);
     }
 
     #[test]
@@ -326,10 +311,10 @@ mod tests {
             assert!(reply.answers().is_empty());
             assert_eq!(reply.response_code(), ResponseCode::NoError);
         }
-        for name in ["printer.local.", "nas.lan.", "localhost.", "printer."] {
+        for name in ["localhost.", "test.localhost."] {
             assert!(ask(&mut pool, name, RecordType::A).is_none());
         }
-        assert!(pool.answer(&[0; 12], |_| true).is_err());
+        assert!(pool.answer(&[0; 12]).is_err());
         assert!(pool.leases.is_empty());
     }
 }

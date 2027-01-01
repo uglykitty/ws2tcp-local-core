@@ -1,6 +1,6 @@
 //! Network Extension owns the interface, DNS settings and routes on Apple platforms.
 use super::{GatewayForwarder, PacketDevice, Resolver, TunConfig, serve};
-use anyhow::{Context, Result};
+use anyhow::Result;
 use std::{io, net::SocketAddr};
 use tokio::sync::{Mutex, mpsc};
 
@@ -43,14 +43,6 @@ pub async fn run_packet_flow(
 ) -> Result<()> {
     let config = TunConfig::default();
     let dns = Resolver::new(upstream, true, config.address, config.address6)?;
-    let url = url::Url::parse(gateway.0.gateway.base())?;
-    let host = url.host_str().context("missing gateway host")?;
-    if let Some(pool) = &dns.pool {
-        pool.lock()
-            .unwrap()
-            .transport_hosts
-            .push(host.trim_end_matches('.').to_ascii_lowercase());
-    }
     let dev = PacketFlow {
         incoming: Mutex::new(incoming),
         write,

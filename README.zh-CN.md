@@ -52,6 +52,17 @@ let _ = stop_tx.send(());
 task.await??;
 ```
 
+## DNS 与域名学习
+
+TUN 为直连和代理域名统一分配 Fake-IP，每个新的 TCP 或 UDP 流按当前规则分流。
+直连使用启动前保存的 DNS 服务器解析。localhost、网关和上游代理域名保留原解析路径。
+
+在 TOML 顶层设置 `proxy_mode = "auto"`，并在 `[learning]` 中设置 `enabled = true`，
+可在符合条件的 TCP 直连建连失败时通过网关重试一次。解析失败的名称可能发给网关。
+收到有效载荷后才算成功。启动前克隆 `settings.learning`，在阻塞线程中调用
+`Learning::report`，参数支持 `list`、`stats`、`export`、`clear`。默认记录在配置目录下的
+`learned-domains.json` 中，导出后请人工审核规则。
+
 ## Gateway 认证
 
 客户端同一时间只使用一种方式向 gateway 认证，由 `Settings::auth_mode` 选择，默认是 `Token`。`Basic`（健康检查，然后每个连接发送 Basic 认证）

@@ -1,6 +1,6 @@
 use super::fake::{self, Pool};
 use crate::dns::{self, WAIT};
-use crate::routing_rules::RoutingRules;
+
 use anyhow::{Context, Result, ensure};
 use hickory_proto::{op::Message, rr::RData};
 use std::{
@@ -56,16 +56,13 @@ impl Resolver {
         Ok(None)
     }
 
-    pub async fn answer(&self, request: &[u8], tcp: bool, rules: &RoutingRules) -> Result<Vec<u8>> {
+    pub async fn answer(&self, request: &[u8], tcp: bool) -> Result<Vec<u8>> {
         let start = Instant::now();
         let mut source = "upstream";
         let result = async {
             ensure!(dns::query(request), "invalid DNS query");
             if let Some(pool) = &self.pool
-                && let Some(reply) = pool
-                    .lock()
-                    .unwrap()
-                    .answer(request, |host| rules.should_proxy_host(host))?
+                && let Some(reply) = pool.lock().unwrap().answer(request)?
             {
                 source = "fake-ip";
                 return Ok(reply);
@@ -102,17 +99,94 @@ impl Resolver {
         result
     }
 
-    pub async fn tcp(
-        &self,
-        mut stream: impl AsyncRead + AsyncWrite + Unpin,
-        rules: &RoutingRules,
-    ) -> Result<()> {
+    pub async fn tcp(&self, mut stream: impl AsyncRead + AsyncWrite + Unpin) -> Result<()> {
         loop {
             let request = timeout(Duration::from_secs(30), dns::read_frame(&mut stream)).await??;
-            let reply = self.answer(&request, true, rules).await?;
+            let reply = self.answer(&request, true).await?;
             timeout(WAIT, dns::write_frame(&mut stream, &reply)).await??;
         }
     }
+}
+
+// Query the pre-TUN DNS server explicitly. Using the system resolver here can
+// return our own synthetic address and route a direct connection back into TUN.
+pub(crate) async fn resolve(
+    upstream: SocketAddr,
+    host: &str,
+    port: u16,
+    prefer_v6: bool,
+) -> Result<Vec<SocketAddr>> {
+    use hickory_proto::rr::RecordType::{A, AAAA};
+    let families = if prefer_v6 { [AAAA, A] } else { [A, AAAA] };
+    timeout(WAIT, async {
+        for kind in families {
+            let addresses = lookup(upstream, host, port, kind).await?;
+            if !addresses.is_empty() {
+                return Ok(addresses);
+            }
+        }
+        anyhow::bail!("no addresses for {host}")
+    })
+    .await
+    .context("DNS upstream timeout")?
+}
+
+async fn lookup(
+    upstream: SocketAddr,
+    host: &str,
+    port: u16,
+    kind: hickory_proto::rr::RecordType,
+) -> Result<Vec<SocketAddr>> {
+    use hickory_proto::{
+        op::{Query, ResponseCode},
+        rr::{Name, RecordType},
+    };
+    let mut name = Name::from_ascii(host)?;
+    name.set_fqdn(true);
+    for _ in 0..8 {
+        let mut query = Message::new();
+        query
+            .set_id(rand::random())
+            .set_recursion_desired(true)
+            .add_query(Query::query(name.clone(), kind));
+        let wire = query.to_vec()?;
+        let mut reply = Message::from_vec(&dns::exchange_udp(upstream, &wire).await?)?;
+        if reply.truncated() {
+            reply = Message::from_vec(&dns::exchange_tcp(upstream, &wire).await?)?;
+        }
+        ensure!(
+            !reply.truncated() && reply.queries() == query.queries(),
+            "unexpected DNS answer"
+        );
+        ensure!(
+            reply.response_code() == ResponseCode::NoError,
+            "DNS for {host}: {}",
+            reply.response_code()
+        );
+        let original = name.clone();
+        for _ in 0..8 {
+            let alias = reply.answers().iter().find_map(|rr| match rr.data()? {
+                RData::CNAME(c) if rr.name() == &name => Some(c.0.clone()),
+                _ => None,
+            });
+            let Some(alias) = alias else { break };
+            name = alias;
+        }
+        let mut addresses = Vec::new();
+        for rr in reply.answers().iter().filter(|r| r.name() == &name) {
+            let ip = match rr.data() {
+                Some(RData::A(a)) if kind == RecordType::A => a.0.into(),
+                Some(RData::AAAA(a)) if kind == RecordType::AAAA => a.0.into(),
+                _ => continue,
+            };
+            ensure!(!fake::contains(ip), "upstream returned a synthetic address");
+            addresses.push(SocketAddr::new(ip, port));
+        }
+        if !addresses.is_empty() || name == original {
+            return Ok(addresses);
+        }
+    }
+    anyhow::bail!("DNS alias limit exceeded for {host}")
 }
 
 // Keep arbitrary TXT data and raw packets out of the GUI log.

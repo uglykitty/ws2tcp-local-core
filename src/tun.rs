@@ -3,7 +3,7 @@ pub(crate) mod apple;
 mod fake;
 #[cfg(target_os = "linux")]
 mod linux;
-mod resolver;
+pub(crate) mod resolver;
 #[cfg(not(target_vendor = "apple"))]
 mod system_dns;
 #[cfg(windows)]
@@ -138,23 +138,6 @@ async fn run(
         fake_ip,
         ..
     } = config;
-    // Windows also uses Wintun DNS for our own transport lookups. Returning
-    // a synthetic gateway address would send the tunnel back into itself.
-    #[cfg(windows)]
-    if let Some(pool) = resolver.as_ref().and_then(|r| r.pool.as_ref()) {
-        let url = url::Url::parse(gateway.0.gateway.base())?;
-        let mut pool = pool.lock().unwrap();
-        for host in [
-            url.host_str(),
-            gateway.0.upstream_proxy.as_ref().map(|p| p.endpoint().0),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            pool.transport_hosts
-                .push(host.trim_end_matches('.').to_ascii_lowercase());
-        }
-    }
     #[cfg(target_os = "linux")]
     let hops = if gateway.0.routing_rules.is_direct() && gateway.0.upstream_proxy.is_none() {
         Vec::new()
@@ -212,7 +195,7 @@ fn proxy_real_ip(gateway: &GatewayForwarder, dst: SocketAddr, fake_ip: bool) -> 
     }
 }
 
-// A lease records the DNS decision even if the rules change before connect.
+// A lease carries the original name. Select the exit when the flow opens.
 fn target(dst: SocketAddr, name: Option<&str>, proxy_real: impl FnOnce() -> bool) -> TunTarget {
     if let Some(host) = name {
         TunTarget::Domain(host.to_owned(), dst.port())
@@ -285,8 +268,26 @@ async fn serve(
     resolver: Option<Resolver>,
     #[cfg(windows)] outbound: windows::outbound::Outbound,
 ) -> Result<()> {
-    if let Some(pool) = resolver.as_ref().and_then(|dns| dns.pool.as_ref()) {
-        pool.lock().unwrap().family = gateway.0.fake_ip_family;
+    if let Some(dns) = &resolver
+        && let Some(pool) = &dns.pool
+    {
+        let mut pool = pool.lock().unwrap();
+        pool.family = gateway.0.fake_ip_family;
+        let url = url::Url::parse(gateway.0.gateway.base())?;
+        for host in [
+            url.host_str(),
+            gateway.0.upstream_proxy.as_ref().map(|p| p.endpoint().0),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            pool.transport_hosts
+                .push(host.trim_end_matches('.').to_ascii_lowercase());
+        }
+        ensure!(
+            *gateway.0.tun_dns.get_or_init(|| dns.upstream) == dns.upstream,
+            "conflicting TUN DNS servers"
+        );
     }
     let (stack, runner, udp, tcp) = StackBuilder::default()
         .mtu(1500)
@@ -382,10 +383,13 @@ async fn serve(
                     tasks.spawn(async move {
                         let result = async {
                             if let Some(dns) = &dns && dst.port() == 53 {
-                                return dns.tcp(stream, &gateway.0.routing_rules).await;
+                                return dns.tcp(stream).await;
                             }
                             let lease = dns.as_ref().map(|d| d.lease(dst)).transpose()?.flatten();
-                            let route = target(dst, lease.as_deref(), || proxy_real_ip(&gateway, dst, fake_ip));
+                            if let Some(host)=lease.as_deref() {
+                                return gateway.tcp_lease(stream,src,dst,host).await;
+                            }
+                            let route = target(dst, None, || proxy_real_ip(&gateway, dst, fake_ip));
                             #[cfg(windows)]
                             if let TunTarget::Direct(addr) = route && !outbound.via_proxy {
                                 return outbound.tcp(stream, addr).await;
@@ -403,11 +407,10 @@ async fn serve(
                 if let Some(dns) = &resolver && dst.port() == 53 {
                     if tasks.len() < MAX_FLOWS {
                         let dns = dns.clone();
-                        let rules = gateway.0.routing_rules.clone();
                         let tx = tx.clone();
                         tasks.spawn(async move {
                             let result = async {
-                                let reply = dns.answer(&data, false, &rules).await?;
+                                let reply = dns.answer(&data, false).await?;
                                 enqueue_reply(&tx, (reply, dst, src)).await?;
                                 Ok(())
                             }.await;
@@ -428,7 +431,13 @@ async fn serve(
                     tasks.spawn(async move {
                         let result = async {
                             let lease = dns.as_ref().map(|d| d.lease(dst)).transpose()?.flatten();
-                            let route = target(dst, lease.as_deref(), || proxy_real_ip(&gateway, dst, fake_ip));
+                            let route = if let Some(host)=lease.as_deref() && !gateway.should_proxy(host) {
+                                let server=dns.as_ref().context("missing TUN DNS")?.upstream;
+                                let resolved=resolver::resolve(server,host,dst.port(),dst.is_ipv6()).await?;
+                                TunTarget::Direct(resolved[0])
+                            } else {
+                                target(dst, lease.as_deref(), || proxy_real_ip(&gateway, dst, fake_ip))
+                            };
                             #[cfg(windows)]
                             if let TunTarget::Direct(addr) = route {
                                 return outbound.udp(addr, inbound, |bytes| async {
@@ -490,7 +499,7 @@ mod tests {
     }
 
     #[test]
-    fn leases_keep_the_dns_decision_and_real_addresses_follow_mode() {
+    fn leases_preserve_names_and_real_addresses_follow_mode() {
         for dst in ["192.0.2.1:443", "[2001:db8::1]:443"] {
             let addr = dst.parse().unwrap();
             assert!(matches!(target(addr, None, || false), TunTarget::Direct(ip) if ip == addr));

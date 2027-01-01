@@ -84,6 +84,11 @@ impl RoutingRules {
         }
     }
 
+    pub(crate) fn auto_generation(&self) -> Option<u64> {
+        let generation = self.generation.load(Ordering::Acquire);
+        (self.mode() == "auto").then_some(generation)
+    }
+
     pub(crate) fn is_direct(&self) -> bool {
         matches!(
             *self.state.read().expect("routing rules lock poisoned"),

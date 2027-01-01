@@ -5,7 +5,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use tracing::{Instrument, info, warn};
 
-fn request_span() -> tracing::Span {
+pub(crate) fn request_span() -> tracing::Span {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT_ID: AtomicU64 = AtomicU64::new(1);
     tracing::warn_span!(
@@ -164,6 +164,12 @@ pub async fn run_with_ingress<F: Future<Output = Result<()>>>(
             all(feature = "apple-tun", any(target_os = "macos", target_os = "ios"))
         ))]
         fake_ip_family: settings.fake_ip_family,
+        #[cfg(any(
+            all(feature = "tun", any(target_os = "linux", windows)),
+            all(feature = "apple-tun", any(target_os = "macos", target_os = "ios"))
+        ))]
+        tun_dns: Default::default(),
+        learning: settings.learning,
         connect_timeout: settings.connect_timeout,
         buffer_size: settings.buffer_size,
         routing_rules,

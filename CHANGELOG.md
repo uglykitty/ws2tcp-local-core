@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.15.0 - 2027-01-01
+
+### Changed
+
+- TUN now issues Fake-IP addresses for both direct and proxied domains. Routing moves to TCP and UDP flow creation, so cached leases follow mode changes. Direct flows resolve through the pre-TUN DNS server. Localhost and transport endpoints are exempt.
+- Clear client DNS caches after upgrading. The Fake-IP family setting now applies to all synthesized domains.
+
+### Added
+
+- Opt in with `[learning]` and `enabled = true` in auto mode. HTTP, SOCKS5 and TUN TCP connections can fall back once to the gateway if direct setup fails, before any payload is sent.
+- Only a nonempty gateway reply counts as success. Observations are stored locally. Unresolved names may be disclosed to the gateway when fallback is enabled.
+- Library users constructing `Settings` directly should initialize the new `learning` field to `None` to retain the default. Use `Learning::report` to inspect observations.
+
 ## 0.14.0 - 2027-01-01
 
 ### Added

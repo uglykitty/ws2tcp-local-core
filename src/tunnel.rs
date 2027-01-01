@@ -52,6 +52,12 @@ const UDP_DATAGRAM_BUFFER: usize = 65536;
 
 #[derive(Debug, Clone)]
 pub(crate) struct Config {
+    #[cfg(any(
+        all(feature = "tun", any(target_os = "linux", windows)),
+        all(feature = "apple-tun", any(target_os = "macos", target_os = "ios"))
+    ))]
+    pub(crate) tun_dns: std::sync::OnceLock<SocketAddr>,
+    pub(crate) learning: Option<crate::Learning>,
     pub(crate) connect_timeout: Duration,
     pub(crate) gateway: Gateway,
     pub(crate) auth: GatewayAuth,
@@ -105,6 +111,33 @@ impl TunTarget {
 }
 
 impl GatewayForwarder {
+    #[cfg(any(
+        all(feature = "tun", any(target_os = "linux", windows)),
+        all(feature = "apple-tun", any(target_os = "macos", target_os = "ios"))
+    ))]
+    pub(crate) async fn tcp_lease(
+        &self,
+        client: impl AsyncRead + AsyncWrite + Unpin,
+        src: SocketAddr,
+        dst: SocketAddr,
+        host: &str,
+    ) -> Result<()> {
+        use tracing::Instrument;
+        let authority = TunTarget::Domain(host.to_owned(), dst.port()).authority()?;
+        handle_tcp(
+            client,
+            src,
+            authority,
+            Vec::new(),
+            "tun",
+            ReplyStyle::Tun(dst.is_ipv6()),
+            &self.0,
+        )
+        .instrument(crate::service::request_span())
+        .await
+        .with_context(|| format!("TUN TCP target=tcp:{host}:{}", dst.port()))
+    }
+
     pub fn should_proxy(&self, host: &str) -> bool {
         self.0.routing_rules.should_proxy_host(host)
     }
@@ -150,7 +183,7 @@ impl GatewayForwarder {
         }
         let url = self.0.gateway.target_url(&authority);
         let websocket = connect_gateway(&self.0, &url).await?;
-        proxy(client, websocket, Vec::new(), self.0.buffer_size).await
+        proxy(client, websocket, Vec::new(), self.0.buffer_size, None).await
     }
 
     pub async fn udp<F: Future<Output = Result<()>>>(
@@ -174,19 +207,29 @@ impl GatewayForwarder {
 /// bytes start flowing, while an ordinary HTTP proxy request has no such reply of
 /// its own (the origin server's response passes straight through the tunnel).
 enum ReplyStyle {
+    #[cfg(any(
+        all(feature = "tun", any(target_os = "linux", windows)),
+        all(feature = "apple-tun", any(target_os = "macos", target_os = "ios"))
+    ))]
+    Tun(bool),
     HttpConnect,
     HttpPlain,
     Socks5,
 }
 
 impl ReplyStyle {
-    async fn write_success(&self, client: &mut TcpStream) -> Result<()> {
+    async fn write_success(&self, client: &mut (impl AsyncWrite + Unpin)) -> Result<()> {
         match self {
             Self::HttpConnect => client
                 .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                 .await
                 .context("write CONNECT success response failed"),
             Self::HttpPlain => Ok(()),
+            #[cfg(any(
+                all(feature = "tun", any(target_os = "linux", windows)),
+                all(feature = "apple-tun", any(target_os = "macos", target_os = "ios"))
+            ))]
+            Self::Tun(_) => Ok(()),
             Self::Socks5 => client
                 .write_all(&socks5::SUCCESS_REPLY)
                 .await
@@ -194,8 +237,13 @@ impl ReplyStyle {
         }
     }
 
-    async fn write_error(&self, client: &mut TcpStream) {
+    async fn write_error(&self, client: &mut (impl AsyncWrite + Unpin)) {
         match self {
+            #[cfg(any(
+                all(feature = "tun", any(target_os = "linux", windows)),
+                all(feature = "apple-tun", any(target_os = "macos", target_os = "ios"))
+            ))]
+            Self::Tun(_) => {}
             Self::HttpConnect | Self::HttpPlain => {
                 let _ = write_http_error(client, "502 Bad Gateway").await;
             }
@@ -219,9 +267,6 @@ pub(crate) async fn handle_client(
         }
     };
     let authority = request.authority().to_owned();
-    tracing::Span::current().record("target", format_args!("tcp:{authority}"));
-    let host = host_from_authority(&authority)?;
-    let should_proxy = config.routing_rules.should_proxy_host(host);
     let log_kind = request.log_kind();
     let reply = if request.is_connect() {
         ReplyStyle::HttpConnect
@@ -230,6 +275,31 @@ pub(crate) async fn handle_client(
     };
     let initial_client_bytes = request.initial_client_bytes();
 
+    handle_tcp(
+        client,
+        peer_addr,
+        authority,
+        initial_client_bytes,
+        log_kind,
+        reply,
+        &config,
+    )
+    .await
+}
+
+// All domain-aware TCP ingresses select the route exactly once, before writing payload.
+async fn handle_tcp(
+    client: impl AsyncRead + AsyncWrite + Unpin,
+    peer_addr: SocketAddr,
+    authority: String,
+    initial_client_bytes: Vec<u8>,
+    log_kind: &'static str,
+    reply: ReplyStyle,
+    config: &Config,
+) -> Result<()> {
+    tracing::Span::current().record("target", format_args!("tcp:{authority}"));
+    let host = host_from_authority(&authority)?;
+    let should_proxy = config.routing_rules.should_proxy_host(host);
     if !should_proxy {
         return handle_direct(
             client,
@@ -241,6 +311,7 @@ pub(crate) async fn handle_client(
             DirectOptions {
                 proxy: config.upstream_proxy.as_deref(),
                 timeout: config.connect_timeout,
+                config: Some(config),
             },
         )
         .await;
@@ -253,7 +324,10 @@ pub(crate) async fn handle_client(
         initial_client_bytes,
         log_kind,
         reply,
-        config,
+        GatewayOptions {
+            config,
+            attempt: None,
+        },
     )
     .await
 }
@@ -278,34 +352,14 @@ pub(crate) async fn handle_socks_client(
         }
     };
 
-    tracing::Span::current().record("target", format_args!("tcp:{}", request.authority));
-    let host = host_from_authority(&request.authority)?;
-    let should_proxy = config.routing_rules.should_proxy_host(host);
-
-    if !should_proxy {
-        return handle_direct(
-            client,
-            peer_addr,
-            request.authority,
-            Vec::new(),
-            "socks5",
-            ReplyStyle::Socks5,
-            DirectOptions {
-                proxy: config.upstream_proxy.as_deref(),
-                timeout: config.connect_timeout,
-            },
-        )
-        .await;
-    }
-
-    handle_gateway(
+    handle_tcp(
         client,
         peer_addr,
         request.authority,
         Vec::new(),
         "socks5",
         ReplyStyle::Socks5,
-        config,
+        &config,
     )
     .await
 }
@@ -615,20 +669,26 @@ async fn open_gateway(config: &Config, ws_url: &str) -> Result<GatewayWebSocket>
     }
 }
 
+struct GatewayOptions<'a> {
+    config: &'a Config,
+    attempt: Option<crate::learning::Attempt>,
+}
+
 async fn handle_gateway(
-    mut client: TcpStream,
+    mut client: impl AsyncRead + AsyncWrite + Unpin,
     peer_addr: SocketAddr,
     authority: String,
     initial_client_bytes: Vec<u8>,
     log_kind: &'static str,
     reply: ReplyStyle,
-    config: Arc<Config>,
+    options: GatewayOptions<'_>,
 ) -> Result<()> {
+    let config = options.config;
     let ws_url = config.gateway.target_url(&authority);
 
     let start = Instant::now();
-    debug!(%peer_addr,  kind = log_kind, "gateway request");
-    let websocket = match connect_gateway(&config, &ws_url).await {
+    debug!(%peer_addr, kind = log_kind, "gateway request");
+    let websocket = match connect_gateway(config, &ws_url).await {
         Ok(websocket) => websocket,
         Err(err) => {
             reply.write_error(&mut client).await;
@@ -638,7 +698,6 @@ async fn handle_gateway(
 
     info!(
         %peer_addr,
-
         kind = log_kind,
         transport = gateway_transport(&websocket),
         elapsed_ms = start.elapsed().as_millis() as u64,
@@ -647,12 +706,20 @@ async fn handle_gateway(
 
     reply.write_success(&mut client).await?;
 
-    proxy(client, websocket, initial_client_bytes, config.buffer_size).await
+    proxy(
+        client,
+        websocket,
+        initial_client_bytes,
+        config.buffer_size,
+        options.attempt,
+    )
+    .await
 }
 
 struct DirectOptions<'a> {
     proxy: Option<&'a UpstreamProxy>,
     timeout: Duration,
+    config: Option<&'a Config>,
 }
 
 async fn establish<T>(
@@ -678,7 +745,7 @@ async fn establish<T>(
 /// through the upstream proxy when there is one, so that no connection leaves the machine
 /// around it.
 async fn handle_direct(
-    mut client: TcpStream,
+    mut client: impl AsyncRead + AsyncWrite + Unpin,
     peer_addr: SocketAddr,
     authority: String,
     initial_client_bytes: Vec<u8>,
@@ -687,9 +754,78 @@ async fn handle_direct(
     options: DirectOptions<'_>,
 ) -> Result<()> {
     let start = Instant::now();
-    debug!(%peer_addr,  kind = log_kind,
+    debug!(%peer_addr, kind = log_kind,
         via_upstream_proxy = options.proxy.is_some(), "direct request");
-    let connected = establish(options.timeout, &format!("target {authority}"), async {
+    let mut candidate = options.config.and_then(|config| {
+        if options.proxy.is_some() {
+            return None;
+        }
+        let learning = config.learning.as_ref()?;
+        let generation = config.routing_rules.auto_generation()?;
+        let (host, port) = split_authority(&authority).ok()?;
+        Some((
+            config,
+            learning,
+            generation,
+            crate::learning::domain(host)?,
+            port,
+        ))
+    });
+    let limit = candidate.as_ref().map_or(options.timeout, |(_, l, ..)| {
+        options.timeout.min(l.timeout())
+    });
+    let mut resolving = false;
+    let mut private = false;
+    let connected = establish(limit, &format!("target {authority}"), async {
+        #[cfg(not(any(
+            all(feature = "tun", any(target_os = "linux", windows)),
+            all(feature = "apple-tun", any(target_os = "macos", target_os = "ios"))
+        )))]
+        let addresses: Option<Vec<SocketAddr>> = None;
+        #[cfg(any(
+            all(feature = "tun", any(target_os = "linux", windows)),
+            all(feature = "apple-tun", any(target_os = "macos", target_os = "ios"))
+        ))]
+        let addresses = if let Some(server) = options.config.and_then(|c| c.tun_dns.get())
+            && options.proxy.is_none_or(UpstreamProxy::resolves_locally)
+            && let Ok((host, port)) = split_authority(&authority)
+            && host.parse::<std::net::IpAddr>().is_err()
+        {
+            resolving = true;
+            let resolved = crate::tun::resolver::resolve(
+                *server,
+                host,
+                port,
+                matches!(reply, ReplyStyle::Tun(true)),
+            )
+            .await?;
+            resolving = false;
+            Some(resolved)
+        } else {
+            None
+        };
+        if candidate.is_some() || addresses.is_some() {
+            let addresses = match addresses {
+                Some(addrs) => addrs,
+                None => {
+                    resolving = true;
+                    let resolved: Vec<_> = tokio::net::lookup_host(&authority).await?.collect();
+                    if resolved.is_empty() {
+                        anyhow::bail!("no addresses for target")
+                    }
+                    resolving = false;
+                    resolved
+                }
+            };
+            private = addresses
+                .iter()
+                .any(|addr| !crate::learning::public_ip(addr.ip()));
+            if let Some(proxy) = options.proxy {
+                let addr = addresses[0];
+                return Ok(proxy.connect(&addr.ip().to_string(), addr.port()).await?);
+            }
+            return Ok(TcpStream::connect(addresses.as_slice()).await?);
+        }
         Ok(match options.proxy {
             Some(proxy) => {
                 let (host, port) = split_authority(&authority)?;
@@ -699,15 +835,62 @@ async fn handle_direct(
         })
     })
     .await;
+    if private {
+        candidate = None;
+    }
     let mut upstream = match connected {
-        Ok(upstream) => upstream,
+        Ok(upstream) => {
+            if let Some((_, learning, _, domain, port)) = candidate {
+                learning.record(domain, port, None, None);
+            }
+            upstream
+        }
         Err(err) => {
+            if let Some((config, learning, generation, domain, port)) = candidate
+                && config.routing_rules.auto_generation() == Some(generation)
+            {
+                use std::io::ErrorKind;
+                let (reason, retry) = match err.downcast_ref::<std::io::Error>().map(|e| e.kind()) {
+                    _ if resolving => ("dns", true),
+                    Some(ErrorKind::TimedOut) => ("timeout", true),
+                    Some(ErrorKind::ConnectionReset) => ("reset", true),
+                    Some(ErrorKind::NetworkUnreachable | ErrorKind::HostUnreachable) => {
+                        ("unreachable", true)
+                    }
+                    Some(ErrorKind::ConnectionRefused) => ("refused", false),
+                    _ => ("other", false),
+                };
+                if retry && learning.fallback() {
+                    info!(%peer_addr,reason,elapsed_ms=start.elapsed().as_millis() as u64,"direct connect failed, retrying via gateway");
+                    let attempt = crate::learning::Attempt {
+                        learning: learning.clone(),
+                        domain,
+                        port,
+                        error: reason,
+                        replied: false,
+                    };
+                    return handle_gateway(
+                        client,
+                        peer_addr,
+                        authority,
+                        initial_client_bytes,
+                        log_kind,
+                        reply,
+                        GatewayOptions {
+                            config,
+                            attempt: Some(attempt),
+                        },
+                    )
+                    .await;
+                }
+                learning.record(domain, port, Some(reason), None);
+            }
             reply.write_error(&mut client).await;
             return Err(err);
         }
     };
 
-    info!(%peer_addr,  kind = log_kind,
+    info!(%peer_addr, kind = log_kind,
         via_upstream_proxy = options.proxy.is_some(), elapsed_ms = start.elapsed().as_millis() as u64, "direct connected");
     reply.write_success(&mut client).await?;
 
@@ -901,7 +1084,7 @@ async fn send_udp_datagram_to_client(
     Ok(())
 }
 
-async fn write_http_error(client: &mut TcpStream, status: &str) -> Result<()> {
+async fn write_http_error(client: &mut (impl AsyncWrite + Unpin), status: &str) -> Result<()> {
     let response = format!("HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
     client
         .write_all(response.as_bytes())
@@ -914,6 +1097,7 @@ async fn proxy(
     websocket: GatewayWebSocket,
     initial_client_bytes: Vec<u8>,
     buffer_size: usize,
+    mut attempt: Option<crate::learning::Attempt>,
 ) -> Result<()> {
     let (mut ws_writer, mut ws_reader) = websocket.split();
     let start = Instant::now();
@@ -947,10 +1131,12 @@ async fn proxy(
             message = ws_reader.next() => {
                 match message {
                     Some(Ok(Message::Binary(bytes))) => {
+                        if !bytes.is_empty() && let Some(mut a)=attempt.take(){a.reply();}
                         client_writer.write_all(&bytes).await.context("write websocket binary frame to client failed")?;
                         rx_bytes += bytes.len() as u64;
                     }
                     Some(Ok(Message::Text(text))) => {
+                        if !text.is_empty() && let Some(mut a)=attempt.take(){a.reply();}
                         client_writer.write_all(text.as_bytes()).await.context("write websocket text frame to client failed")?;
                         rx_bytes += text.len() as u64;
                     }
@@ -1054,6 +1240,7 @@ mod tests {
             "connect",
             ReplyStyle::HttpConnect,
             DirectOptions {
+                config: None,
                 proxy: Some(&proxy),
                 timeout: Duration::from_millis(50),
             },
@@ -1089,6 +1276,7 @@ mod tests {
                 "test",
                 ReplyStyle::HttpConnect,
                 DirectOptions {
+                    config: None,
                     proxy: Some(&proxy),
                     timeout: Duration::from_secs(10),
                 },
@@ -1133,6 +1321,7 @@ mod tests {
             "test",
             ReplyStyle::HttpConnect,
             DirectOptions {
+                config: None,
                 proxy: Some(&proxy),
                 timeout: Duration::from_secs(10),
             },
@@ -1167,6 +1356,7 @@ mod tests {
                 "test",
                 ReplyStyle::HttpConnect,
                 DirectOptions {
+                    config: None,
                     proxy: None,
                     timeout: Duration::from_secs(10),
                 },

@@ -30,7 +30,7 @@ pub enum ProxyMode {
     Direct,
 }
 
-/// Address families synthesized for proxied names. Direct DNS queries pass through.
+/// Address families synthesized by TUN before selecting a route.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum FakeIpFamily {
@@ -60,6 +60,7 @@ pub enum AuthMode {
 
 #[derive(Debug, Clone)]
 pub struct Settings {
+    pub learning: Option<crate::Learning>,
     pub listen: SocketAddr,
     pub socks_listen: Option<SocketAddr>,
     pub gateway: String,
@@ -118,6 +119,7 @@ impl Settings {
 
 #[derive(Debug, Default, Deserialize)]
 struct FileSettings {
+    learning: Option<crate::learning::Options>,
     listen: Option<SocketAddr>,
     socks_listen: Option<SocketAddr>,
     gateway: Option<String>,
@@ -218,6 +220,10 @@ impl Settings {
             bail!("connect_timeout_secs must be positive");
         }
         Ok(Self {
+            learning: file_settings
+                .learning
+                .unwrap_or_default()
+                .open(config_dir.as_deref())?,
             connect_timeout: Duration::from_secs(seconds),
             listen,
             socks_listen: overrides.socks_listen.or(file_settings.socks_listen),
@@ -341,6 +347,7 @@ mod tests {
             buffer_size: DEFAULT_BUFFER_SIZE,
             log_level: None,
             custom_domain_rules: None,
+            learning: None,
             connect_timeout: Duration::from_secs(10),
             rule_refresh_interval: Duration::from_secs(DEFAULT_RULE_REFRESH_INTERVAL_SECS),
             gfwlist_urls: resolve_gfwlist_urls(None).unwrap(),

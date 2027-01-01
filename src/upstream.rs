@@ -57,6 +57,14 @@ pub struct UpstreamProxy {
 }
 
 impl UpstreamProxy {
+    #[cfg(any(
+        all(feature = "tun", any(target_os = "linux", windows)),
+        all(feature = "apple-tun", any(target_os = "macos", target_os = "ios"))
+    ))]
+    pub(crate) fn resolves_locally(&self) -> bool {
+        matches!(self.kind, Kind::Socks5)
+    }
+
     pub(crate) fn endpoint(&self) -> (&str, u16) {
         (&self.host, self.port)
     }
