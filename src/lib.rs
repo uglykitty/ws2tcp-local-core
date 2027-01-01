@@ -5,7 +5,7 @@ mod gateway_check;
 mod http3;
 mod http_proxy;
 mod learning;
-pub use learning::Learning;
+pub use learning::{Learning, Options as LearningOptions};
 mod routing_rules;
 pub mod service;
 mod session;

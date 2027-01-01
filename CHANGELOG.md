@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.15.1 - 2027-01-02
+
+- Expose `LearningOptions` and its `open` method so embedded clients can use the same learning settings and reports as the CLI.
+
 ## 0.15.0 - 2027-01-01
 
 ### Changed

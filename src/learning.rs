@@ -12,7 +12,7 @@ use std::{
 
 #[derive(Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub(crate) struct Options {
+pub struct Options {
     enabled: bool,
     fallback: bool,
     direct_timeout_secs: u64,
@@ -137,7 +137,7 @@ fn save(path: &Path, events: &VecDeque<Event>) -> Result<()> {
 }
 
 impl Options {
-    pub(crate) fn open(mut self, dir: Option<&Path>) -> Result<Option<Learning>> {
+    pub fn open(mut self, dir: Option<&Path>) -> Result<Option<Learning>> {
         ensure!(!self.auto_apply, "automatic rule changes are unsupported");
         if !self.enabled {
             return Ok(None);
